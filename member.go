@@ -31,6 +31,12 @@ type task struct {
 	ends    map[string]int64 // where the input is known to reach
 	paused  map[string]bool
 	arrived time.Time
+	quiet   time.Time // since when an input has had nothing while others have
+
+	// Calls made with Async, in the order of their records.
+	calls     []*asyncCall
+	calling   context.Context // ends when they are given up
+	stopCalls context.CancelFunc
 
 	behind   atomic.Int64
 	views    sync.WaitGroup // looks at the state that are going on
@@ -121,6 +127,9 @@ func runMember(ctx context.Context, cfg *Config) error {
 		}
 	}
 
+	for _, t := range m.tasks {
+		t.hangUp()
+	}
 	// Whatever is unfinished is undone, then we say goodbye.
 	stopHB()
 	<-hbDone
@@ -142,8 +151,10 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 			return err
 		}
 		if no != m.seen {
-			if err := m.commit(ctx); err != nil {
+			if undone, err := m.commitOrUndo(ctx); err != nil {
 				return err
+			} else if undone {
+				continue
 			}
 			m.reassign(taskCtx, target)
 			m.seen = no
@@ -160,7 +171,7 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 		if ctx.Err() != nil { // asked to stop: finish what we have
 			fin, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := m.commit(fin); err != nil {
+			if _, err := m.commitOrUndo(fin); err != nil {
 				return err
 			}
 			return errClosed
@@ -184,15 +195,43 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 				t.measure()
 			}
 		}
+		if err := m.allAnswers(ctx, math.MaxInt); err == errUndo {
+			if err := m.undo(ctx); err != nil {
+				return err
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
 		if err := m.tick(); err != nil {
 			return err
 		}
 		if m.inTxn && time.Since(m.since) >= m.cfg.CommitEvery {
-			if err := m.commit(ctx); err != nil {
+			if _, err := m.commitOrUndo(ctx); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// commitOrUndo commits, or takes everything back if Async brought up a record that
+// belongs in the dead letter topic.
+func (m *member) commitOrUndo(ctx context.Context) (undone bool, err error) {
+	if err := m.commit(ctx); err != errUndo {
+		return false, err
+	}
+	return true, m.undo(ctx)
+}
+
+func (m *member) allAnswers(ctx context.Context, most int) error {
+	for _, t := range m.tasks {
+		if t.ready {
+			if err := m.answers(ctx, t, most); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *member) take(fs kgo.Fetches) error {
@@ -249,14 +288,15 @@ func (m *member) merge(t *task) error {
 			m.more = true // let others, and the commit, have a turn
 			break
 		}
-		pick := ""
+		pick, empty := "", false
 		for _, topic := range m.cfg.inputs { // on equal times the first input wins
 			q := t.queues[topic]
 			if len(q) == 0 {
 				if t.fetched[topic] < t.ends[topic] && time.Since(t.arrived) < waitForInput {
-					pick = ""
+					pick, empty = "", false
 					break
 				}
+				empty = empty || m.regroup[topic] == nil
 				continue
 			}
 			if pick == "" || q[0].Timestamp.Before(t.queues[pick][0].Timestamp) {
@@ -264,6 +304,14 @@ func (m *member) merge(t *task) error {
 			}
 		}
 		if pick == "" {
+			break
+		}
+		if !empty {
+			t.quiet = time.Time{}
+		} else if t.quiet.IsZero() {
+			t.quiet = time.Now()
+		}
+		if empty && time.Since(t.quiet) < m.cfg.WaitForInputs {
 			break
 		}
 		r := t.queues[pick][0]
@@ -347,7 +395,12 @@ func (m *member) process(t *task, r *kgo.Record) error {
 	t.next[r.Topic] = r.Offset + 1
 	m.cfg.app.stats.processed.Add(1)
 	m.move(r.Topic, r.Partition, r.Offset+1)
-	return nil
+	if len(t.calls) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.TxnTimeout)
+	defer cancel()
+	return m.answers(ctx, t, m.cfg.AsyncCalls)
 }
 
 // move notes an input position to be saved with this transaction.
@@ -380,6 +433,9 @@ func (m *member) commit(ctx context.Context) error {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout)
 	defer cancel()
+	if err := m.allAnswers(ctx, 0); err != nil {
+		return err
+	}
 	eos := m.cfg.Guarantee == ExactlyOnce
 	for _, t := range m.tasks {
 		if t.ready {
@@ -413,7 +469,7 @@ func (m *member) commit(ctx context.Context) error {
 	// so then the position is saved on its own. Nothing else needs to match it.
 	txn := eos && m.produced
 	if len(m.dirty) > 0 {
-		if err := m.g.commit(ctx, m.dirty, m.txnID, txn); err != nil {
+		if err := m.g.commit(ctx, m.cl, m.dirty, m.txnID, txn); err != nil {
 			return fmt.Errorf("save position: %w", err)
 		}
 	}
@@ -647,6 +703,16 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 			t.disk = nil
 		}
 	}()
+	if m.cfg.TakeOver != "" {
+		if err := m.takeOver(ctx, t.partition); err != nil {
+			return 0, err
+		}
+		if len(m.cfg.Regroup) > 0 {
+			if err := m.allTakenOver(ctx); err != nil {
+				return 0, err
+			}
+		}
+	}
 	ask, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+10*time.Second)
 	defer cancel()
 	next, err := m.g.committed(ask, t.partition)
@@ -708,13 +774,26 @@ func (m *member) readChangelog(ctx context.Context, t *task, s *store, topic str
 	if err != nil || at >= end {
 		return 0, err
 	}
+	err = m.readRange(ctx, topic, t.partition, at, end, func(rs []*kgo.Record, next int64) error {
+		n += len(rs)
+		return t.disk.apply(s, id, rs, next)
+	})
+	return n, err
+}
+
+// readRange reads the committed records from at up to end, and calls fn with them
+// and with how far it has got.
+func (m *member) readRange(ctx context.Context, topic string, partition int32, at, end int64, fn func(rs []*kgo.Record, next int64) error) error {
+	if at >= end {
+		return nil
+	}
 	rc, err := kgo.NewClient(append(m.cfg.connect(),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.KeepControlRecords(), // transaction markers show how far we have read
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {t.partition: kgo.NewOffset().At(at)}}),
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {partition: kgo.NewOffset().At(at)}}),
 	)...)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer rc.Close()
 	for moved := time.Now(); at < end; {
@@ -722,11 +801,11 @@ func (m *member) readChangelog(ctx context.Context, t *task, s *store, topic str
 		fs := rc.PollFetches(pctx)
 		cancel()
 		if ctx.Err() != nil {
-			return n, ctx.Err()
+			return ctx.Err()
 		}
 		for _, fe := range fs.Errors() {
 			if fe.Topic != "" {
-				return n, fe.Err
+				return fe.Err
 			}
 		}
 		var rs []*kgo.Record
@@ -738,16 +817,15 @@ func (m *member) readChangelog(ctx context.Context, t *task, s *store, topic str
 			}
 		})
 		if at > before {
-			n += len(rs)
 			moved = time.Now()
-			if err := t.disk.apply(s, id, rs, at); err != nil {
-				return n, err
+			if err := fn(rs, at); err != nil {
+				return err
 			}
 		} else if time.Since(moved) > m.cfg.TxnTimeout+10*time.Second {
-			return n, fmt.Errorf("%s stops at %d of %d; %s", topic, at, end, m.whoBlocks(topic, t.partition))
+			return fmt.Errorf("%s stops at %d of %d; %s", topic, at, end, m.whoBlocks(topic, partition))
 		}
 	}
-	return n, nil
+	return nil
 }
 
 // whoBlocks explains which undecided transaction stops a partition from being

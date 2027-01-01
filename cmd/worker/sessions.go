@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -84,4 +86,39 @@ func timers(out string) (gokstreams.Processor, func(*gokstreams.Context, time.Ti
 		wall.Set(c, fmt.Appendf(nil, "%d|%d", r.Partition, r.Offset), time.Now().Add(time.Second))
 		return nil
 	}, wall.Advance
+}
+
+// expiring counts the records of a key until it has been quiet for a while.
+func expiring(out string) gokstreams.Processor {
+	counts := &gokstreams.Expiring{Store: "bursts", After: job.QuietFor, Expired: func(c *gokstreams.Context, key, value []byte) error {
+		c.Emit(out, key, value)
+		return nil
+	}}
+	return func(c *gokstreams.Context, r *kgo.Record) error {
+		if err := counts.Advance(c, r.Timestamp); err != nil {
+			return err
+		}
+		n, _ := strconv.Atoi(string(counts.Get(c, r.Key)))
+		counts.Put(c, r.Key, strconv.AppendInt(nil, int64(n+1), 10))
+		return nil
+	}
+}
+
+// slowly stands in for a question to another service before each record.
+func slowly(process gokstreams.Processor) gokstreams.Processor {
+	return func(c *gokstreams.Context, r *kgo.Record) error {
+		gokstreams.Async(c, r, func(ctx context.Context) (int, error) {
+			select {
+			case <-time.After(time.Duration(rand.IntN(20)) * time.Millisecond):
+			case <-ctx.Done():
+			}
+			return 0, ctx.Err()
+		}, func(c *gokstreams.Context, _ int, err error) error {
+			if err != nil {
+				return err
+			}
+			return process(c, r)
+		})
+		return nil
+	}
 }

@@ -138,8 +138,35 @@ off exactly once: a reminder, or "this sensor has gone quiet".
 `JoinStreams` pairs records of two topics that happened close together. With
 `Unmatched` set it also reports each record that found no partner, once none can
 come any more: left and outer joins.
+`JoinTables` keeps the join of two tables up to date, and `JoinForeign` does so where
+a row of one names a row of the other, such as orders and their customers.
 `JoinTable` looks each record up in a table kept by another topic. Inputs are
 read in order of record time as far as they are already written.
+
+`Expiring` is a store whose values go away by themselves when they have not been
+written for a while.
+
+## Calls to other services
+
+`Async` asks a database or another service without holding up the records behind.
+Many calls run side by side; their answers are dealt with in the order of the
+records, and count once even after a crash:
+
+```go
+gokstreams.Async(c, r, func(ctx context.Context) (Score, error) {
+	return risk.Score(ctx, r.Value)
+}, func(c *gokstreams.Context, s Score, err error) error {
+	c.Emit("scored", r.Key, s.Bytes())
+	return err
+})
+```
+
+## Changing a program
+
+Kafka does not let a running program change its inputs, stores or steps. Give the new
+version another `App` and set `TakeOver` to the old one: when the old one has
+stopped, the new one begins with its state, its position, and the records that
+were on their way between steps. A crash in the middle does no harm.
 
 ## Regrouping, and tables that every worker has
 
@@ -300,6 +327,12 @@ Smaller runs, all with every total right:
   | Timers, both kinds | 13,199 | 15 | not run |
   | Outer join of two streams | 4,883 pairs, 17,463 without a partner | 27 | on the pairs; see below |
   | Join with a table | 15,228 records | 16 | not run |
+  | Join of two tables, last result per key | 2,963 rows | 23 | not run |
+  | The same by foreign key, while a new version takes over | 1,498 rows | 13 | not run |
+  | Values that expire | 12,346 | 19 | not run |
+  | Totals after an `Async` call per record | 38,800 | 20 | not run |
+  | Totals, while a new version takes over | 20,800 | 14 | not run |
+  | Patterns of events | 10,897 matches, 2,202 late arrivals | 16 | see [Flink](compare/flink/README.md) |
 
   The sessions that differ all come from records that arrive after a session has
   closed but would still have touched it. Java reopens the closed session and
@@ -352,8 +385,6 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
 - While a worker is gone and until Kafka notices, nobody can tell the state of its
   keys.
 - A global table is held in memory and read from the start each time.
-- To add or remove stores, inputs or regroupings, use a new `App` name: a running
-  group does not accept a changed program yet.
 - Not tested with state of many gigabytes, for days, or with brokers on separate
   machines.
 

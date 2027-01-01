@@ -148,3 +148,35 @@ func checkTimers(topic string) bool {
 		return fmt.Sprintf("%s#%d", r.Key, got[string(r.Key)])
 	})
 }
+
+// checkExpiring counts per key until it has been quiet. The n-th result of a key
+// is compared with its n-th burst.
+func checkExpiring(topic string) bool {
+	want := map[string]string{}
+	nth := map[string]int{}
+	for _, rs := range byPartition(*in) {
+		type burst struct {
+			n   int
+			due int64
+		}
+		open := map[string]burst{}
+		clock := int64(0)
+		for _, r := range rs {
+			clock = max(clock, r.Timestamp.UnixMilli())
+			for key, b := range open {
+				if b.due <= clock {
+					nth[key]++
+					want[fmt.Sprintf("%s#%d", key, nth[key])] = strconv.Itoa(b.n)
+					delete(open, key)
+				}
+			}
+			key := string(r.Key)
+			open[key] = burst{open[key].n + 1, clock + job.QuietFor.Milliseconds()}
+		}
+	}
+	got := map[string]int{}
+	return compareAs(topic, "expired counts", want, func(r *kgo.Record) string {
+		got[string(r.Key)]++
+		return fmt.Sprintf("%s#%d", r.Key, got[string(r.Key)])
+	})
+}

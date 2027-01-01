@@ -29,6 +29,11 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | Timers, by record time or by the clock on the wall | Kafka Streams, Flink |
 | A window's final value exactly once | Kafka Streams (`suppress`), Flink |
 | Patterns of events: this, then that, within five minutes (package `pattern`) | Flink CEP, Varpulis |
+| Joins of two tables, also by foreign key | Kafka Streams |
+| State that expires by itself (time to live) | Flink, Quix Streams |
+| Calls to slow outside services without holding up the partition | Flink (async I/O) |
+| Waiting a set time for a quiet input | Kafka Streams |
+| A new version of a program, with other stores or steps, takes over the state of the old one | Flink (savepoints) |
 | Joins of two streams: inner, left, outer | Kafka Streams, Flink |
 | Join of a stream with a table: inner, left | Kafka Streams, Goka |
 | Regroup by another key within one program | Kafka Streams, Goka, Quix Streams |
@@ -39,14 +44,6 @@ and an example. Nothing below that heading should be relied on. There are no dat
 
 | Feature | Why not sooner |
 | --- | --- |
-| Joins of two tables, also by foreign key | Needs regrouping first |
-| State that expires by itself (time to live) | Timers can do it by hand |
-| Calls to slow outside services without holding up the partition | Order and retries need care |
-| Waiting a set time for a quiet input | The grace period covers most cases |
-| Topics chosen by a name pattern | Rarely needed |
-| Changing the number of partitions of a running program | Kafka Streams cannot either |
-| Moving state between program versions (Flink's savepoints) | Large; the changelog covers restarts |
-| Changing the stores or steps of a running program without a new name | Kafka 4.4 refuses it for this kind of group |
 | State kept in object storage, to start new workers quickly | Large |
 
 ## Not planned
@@ -57,3 +54,5 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | A cluster or scheduler of its own | Kafka shares out the work, and you already run your services |
 | Connectors for many other systems | Kafka Connect has them |
 | Brokers older than Kafka 4.2 | They cannot share out the work the way this library needs |
+| Topics chosen by a name pattern | Kafka refuses new inputs for a running program of this kind; a new version can take over instead |
+| Changing the number of partitions of a running program | Keys would move away from their state. Kafka Streams cannot either |

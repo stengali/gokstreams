@@ -100,12 +100,13 @@ func (t *task) back() {
 	for _, s := range t.stores {
 		s.forget()
 	}
+	t.hangUp()
 	clear(t.late)
 	t.next = maps.Clone(t.saved)
 	for topic, o := range t.next {
 		t.fetched[topic] = max(o, 0)
 	}
-	t.queues, t.paused, t.arrived = map[string][]*kgo.Record{}, map[string]bool{}, time.Now()
+	t.queues, t.paused, t.arrived, t.quiet = map[string][]*kgo.Record{}, map[string]bool{}, time.Now(), time.Time{}
 }
 
 // positions is where to go on reading.

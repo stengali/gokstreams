@@ -293,12 +293,13 @@ func (g *group) committed(ctx context.Context, partition int32) (map[string]int6
 
 // commit saves the input positions. In a transaction they take effect only if
 // the transaction commits. The broker refuses them if we are no longer a
-// current member, which is what stops a member that was presumed dead.
-func (g *group) commit(ctx context.Context, next map[string]map[int32]int64, txnID string, inTxn bool) error {
+// current member, which is what stops a member that was presumed dead. cl is the
+// client whose transaction it is.
+func (g *group) commit(ctx context.Context, cl *kgo.Client, next map[string]map[int32]int64, txnID string, inTxn bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if inTxn {
-		pid, pepoch, err := g.cl.ProducerID(ctx)
+		pid, pepoch, err := cl.ProducerID(ctx)
 		if err != nil {
 			return err
 		}

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers, patterns or letters")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers, patterns, async, expiring, tables, foreign or letters")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	asking   = flag.Bool("ask", false, "ask the workers for totals over HTTP all the time (only for totals)")
 	standbys = flag.Int("standbys", 0, "warm copies of each partition")
@@ -54,6 +55,7 @@ var (
 	batch    = flag.Int("batch", 200, "records per input transaction")
 	final    = flag.Bool("final-only", false, "check only last totals and the number of results, which takes far less memory")
 	run      = flag.Duration("run", 30*time.Second, "with -prefill, how long to hurt the workers")
+	upgrade  = flag.Bool("upgrade", false, "halfway, replace the program by one with another App that takes over its state")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
 	logs     = flag.String("logs", "/tmp/chaos-logs", "")
@@ -91,7 +93,7 @@ func main() {
 		groups = append(groups, &crew{app: fmt.Sprintf("%s-eos-%d", *in, i)})
 	}
 	for i := range *unsafe {
-		groups = append(groups, &crew{app: fmt.Sprintf("%s-unsafe-%d", *in, i), args: []string{"-unsafe"}})
+		groups = append(groups, &crew{app: fmt.Sprintf("%s-unsafe-%d", *in, i), args: []string{"-unsafe"}, unsafe: true})
 	}
 	topics := []string{*in}
 	if twoInputs() {
@@ -125,13 +127,18 @@ func main() {
 	for i, g := range groups {
 		g.firstPort = 21000 + 100*i
 		g.start()
-		if *asking && len(g.args) == 0 {
+		if *asking && !g.unsafe {
 			a := &asker{g: g, cl: &http.Client{Timeout: 3 * time.Second}}
 			askers[g] = a
 			wg.Go(func() { a.during(stop) })
 		}
 		if !*calm {
 			wg.Go(func() { g.hurt(stop) })
+		}
+	}
+	if *upgrade {
+		for _, g := range groups {
+			wg.Go(func() { time.Sleep(d / 2); g.upgrade() })
 		}
 	}
 	if *prefill {
@@ -177,7 +184,7 @@ func main() {
 			ok = false
 		}
 		good := checkJob(g.out(), want)
-		if len(g.args) == 0 {
+		if !g.unsafe {
 			ok = ok && good
 		} else if good {
 			log.Printf("  NOTE: the control passed, so this run was not violent enough to prove anything")
@@ -188,7 +195,9 @@ func main() {
 	}
 }
 
-func twoInputs() bool { return *jobName == "join" || *jobName == "outer" || *jobName == "table" }
+func twoInputs() bool {
+	return slices.Contains([]string{"join", "outer", "table", "tables", "foreign"}, *jobName)
+}
 
 func checkJob(topic string, want *truth) bool {
 	switch *jobName {
@@ -206,6 +215,10 @@ func checkJob(topic string, want *truth) bool {
 		return checkSliding(topic)
 	case "timers":
 		return checkTimers(topic)
+	case "tables", "foreign":
+		return checkTables(topic, *jobName == "foreign")
+	case "expiring":
+		return checkExpiring(topic)
 	case "patterns":
 		return checkPatterns(topic)
 	case "global":
@@ -310,6 +323,7 @@ type crew struct {
 	app                   string
 	firstPort             int
 	args                  []string
+	unsafe                bool
 	mu                    sync.Mutex
 	procs                 []*exec.Cmd
 	done                  atomic.Bool
@@ -322,7 +336,19 @@ type crew struct {
 // port is where the worker in a slot answers.
 func (g *crew) port(slot int) int { return g.firstPort + slot }
 
-func (g *crew) out() string { return "totals-" + g.app }
+func (g *crew) out() string { return "totals-" + strings.TrimSuffix(g.app, "-next") }
+
+// upgrade kills all workers. The ones that take their place are another App.
+func (g *crew) upgrade() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, c := range g.procs {
+		g.expected.Store(c.Process.Pid, true)
+		c.Process.Signal(syscall.SIGKILL)
+	}
+	g.args = append(g.args, "-take-over", g.app)
+	g.app += "-next"
+}
 
 func (g *crew) start() {
 	g.procs = make([]*exec.Cmd, *workers)
@@ -418,9 +444,13 @@ func (g *crew) catchUp(adm *kadm.Client, last map[string]map[int32]int64) error 
 				behind += max(0, l+1-o.At)
 			}
 		}
-		if *jobName == "regroup" && behind == 0 {
-			// The first step is done. Now what it sent on.
-			topic, last := gokstreams.RegroupTopic(g.app, "by-value"), map[int32]int64{}
+		steps := map[string][]string{"regroup": {"by-value"}, "foreign": {"foreign-ask", "foreign-answer"}}[*jobName]
+		for _, step := range steps {
+			if behind > 0 {
+				break
+			}
+			// The step before is done. Now what it sent on.
+			topic, last := gokstreams.RegroupTopic(g.app, step), map[int32]int64{}
 			read(topic, func(r *kgo.Record) { last[r.Partition] = r.Offset })
 			for p, l := range last {
 				o, _ := os.Lookup(topic, p)

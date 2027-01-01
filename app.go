@@ -87,6 +87,16 @@ type Config struct {
 	// library passes it on and never connects to it.
 	Endpoint string
 
+	// WaitForInputs is for programs with several inputs. Records are taken in the
+	// order of their times, so if one input has nothing for now, should the
+	// others wait, in case something older is still written there? They do for
+	// this long. Default 0: what is not in Kafka yet is not waited for.
+	WaitForInputs time.Duration
+
+	// AsyncCalls is how many calls of Async may be under way per partition.
+	// Default 100.
+	AsyncCalls int
+
 	// Tick, if set, is called about every TickEvery (default one second) by the
 	// clock on the wall, for each partition that has ever had a record. What
 	// it does to state and results is as safe as in Process.
@@ -108,6 +118,14 @@ type Config struct {
 	Workers int
 	// Logf receives progress and failures. Default: nothing is logged.
 	Logf func(format string, args ...any)
+
+	// TakeOver is the App of an earlier version of this program, whose state and
+	// position this one begins with. Kafka does not let a running program change
+	// its inputs, stores or steps, so such a change needs a new App, and this
+	// carries everything over: stores with the same name, positions in the
+	// inputs, and records between steps of Regroup. Stop the old program first;
+	// until it has, the new one waits. Setting this stays harmless afterwards.
+	TakeOver string
 
 	// StateDir is where the state is kept on local disk. It is a copy of the
 	// changelog, used to start faster and to hold more than fits in memory, so
@@ -279,6 +297,9 @@ func (cfg *Config) prepare() error {
 	if cfg.CommitEvery == 0 {
 		cfg.CommitEvery = 100 * time.Millisecond
 	}
+	if cfg.AsyncCalls <= 0 {
+		cfg.AsyncCalls = 100
+	}
 	if cfg.TickEvery == 0 {
 		cfg.TickEvery = time.Second
 	}
@@ -303,6 +324,9 @@ func (cfg *Config) prepare() error {
 			return fmt.Errorf("gokstreams: Endpoint %q is not host:port", cfg.Endpoint)
 		}
 		cfg.endpoint = &kmsg.StreamsGroupHeartbeatRequestUserEndpoint{Host: host, Port: uint16(n)}
+	}
+	if cfg.TakeOver == cfg.App {
+		return errors.New("gokstreams: App has to be another one than TakeOver")
 	}
 	cfg.inputs = slices.Clone(cfg.Inputs)
 	for _, name := range slices.Sorted(maps.Keys(cfg.Regroup)) {

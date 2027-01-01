@@ -1,6 +1,7 @@
 package gokstreams
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -145,11 +146,11 @@ func (t *Tester) run(first *kgo.Record) error {
 		r.Offset = t.offsets[at]
 		t.offsets[at]++
 		t.m.inTxn = true
-		err := t.m.process(t.m.tasks[r.Partition], r)
+		err := t.process(r)
 		if err == errUndo {
 			t.undo()
 			t.m.inTxn = true
-			err = t.m.process(t.m.tasks[r.Partition], r)
+			err = t.process(r)
 		}
 		if err != nil {
 			t.undo()
@@ -163,6 +164,14 @@ func (t *Tester) run(first *kgo.Record) error {
 		todo = append(todo, more...)
 	}
 	return nil
+}
+
+func (t *Tester) process(r *kgo.Record) error {
+	k := t.m.tasks[r.Partition]
+	if err := t.m.process(k, r); err != nil {
+		return err
+	}
+	return t.m.answers(context.Background(), k, 0)
 }
 
 func (t *Tester) undo() {
