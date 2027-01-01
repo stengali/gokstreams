@@ -6,7 +6,8 @@ Stateful processing of Apache Kafka topics in pure Go: running totals that
 survive crashes, without a C library and without Java. Everything builds and is
 tested with `CGO_ENABLED=0`. With cgo on, Pebble uses a little C of its own.
 
-**Status: early, unfinished work. Do not use it for anything that matters.**
+**Status: v0.1, an early preview. Do not use it for anything that matters yet.
+Names and behaviour may still change.**
 
 ## Try it in five minutes
 
@@ -71,7 +72,7 @@ Then get the library and run it:
 
 ```sh
 go mod init try
-go get github.com/stengali/gokstreams@main
+go get github.com/stengali/gokstreams@latest
 go mod tidy
 go build -o counter . && ./counter
 ```
@@ -100,8 +101,8 @@ Two add-ons are modules of their own, so that their many dependencies stay out o
 programs that do not use them:
 
 ```sh
-go get github.com/stengali/gokstreams/registry@main # Avro, Protobuf and JSON with a schema registry
-go get github.com/stengali/gokstreams/iceberg@main  # results into Apache Iceberg tables
+go get github.com/stengali/gokstreams/registry@latest # Avro, Protobuf and JSON with a schema registry
+go get github.com/stengali/gokstreams/iceberg@latest  # results into Apache Iceberg tables
 ```
 
 ## What it does today

@@ -5,7 +5,7 @@ go 1.27.5
 replace github.com/stengali/gokstreams => ../..
 
 require (
-	github.com/stengali/gokstreams v0.0.0-20270101065725-6651cd4f2723
+	github.com/stengali/gokstreams v0.1.0
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 	github.com/twmb/franz-go/plugin/kotel v1.8.0
