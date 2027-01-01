@@ -25,14 +25,20 @@ type group struct {
 
 	// mu is held for a whole heartbeat and for a whole offset commit, so a
 	// commit never carries an epoch that a heartbeat is replacing.
-	mu       sync.Mutex
-	epoch    int32
-	owned    []int32
-	tellAll  bool // owned changed since the last heartbeat
-	target   []int32
-	targetNo int // increases when target changes
-	err      error
-	interval time.Duration
+	mu                    sync.Mutex
+	epoch                 int32
+	owned                 []int32
+	tellAll               bool // owned changed since the last heartbeat
+	target                []int32
+	targetNo              int     // increases when target or copies change
+	copies                []int32 // whose state we should keep a copy of
+	warmups               []int32 // the same, as we are to take them over soon
+	ownCopies, ownWarmups []int32
+	offsets               map[int32]int64 // how far the copies are
+	told                  time.Time       // when we last said that
+	tellEvery             time.Duration
+	err                   error
+	interval              time.Duration
 
 	endpointNo int32 // version of what we know about who has what
 
@@ -40,7 +46,7 @@ type group struct {
 }
 
 func newGroup(cl *kgo.Client, cfg *Config) *group {
-	return &group{cl: cl, cfg: cfg, id: uuid(), interval: time.Second, wake: make(chan struct{}, 1)}
+	return &group{cl: cl, cfg: cfg, id: uuid(), interval: time.Second, offsets: map[int32]int64{}, wake: make(chan struct{}, 1)}
 }
 
 // coordinate sends a request to the group's coordinator, retrying while the
@@ -87,7 +93,7 @@ func (g *group) heartbeat(ctx context.Context) error {
 	req.Group, req.MemberID, req.MemberEpoch = g.cfg.App, g.id, g.epoch
 	if g.epoch == 0 {
 		req.RebalanceTimeoutMillis = 30_000
-		req.ProcessID = &g.id
+		req.ProcessID = &g.cfg.app.id
 		req.UserEndpoint = g.cfg.endpoint
 		sub := kmsg.NewStreamsGroupHeartbeatRequestTopologySubtopology()
 		sub.SubtopologyID = subtopology
@@ -117,13 +123,16 @@ func (g *group) heartbeat(ctx context.Context) error {
 	}
 	req.EndpointInformationEpoch = g.endpointNo
 	if g.epoch == 0 || g.tellAll {
-		req.ActiveTasks = []kmsg.TaskIDs{}
-		if len(g.owned) > 0 {
-			t := kmsg.NewTaskIDs()
-			t.SubtopologyID, t.Partitions = subtopology, g.owned
-			req.ActiveTasks = append(req.ActiveTasks, t)
+		req.ActiveTasks = taskIDs(g.owned)
+		req.StandbyTasks, req.WarmupTasks = taskIDs(g.ownCopies), taskIDs(g.ownWarmups)
+	}
+	if len(g.offsets) > 0 && time.Since(g.told) >= max(g.tellEvery, time.Second) {
+		g.told = time.Now()
+		for p, o := range g.offsets {
+			to := kmsg.NewTaskOffset()
+			to.SubtopologyID, to.Partition, to.Offset = subtopology, p, o
+			req.TaskOffsets = append(req.TaskOffsets, to)
 		}
-		req.StandbyTasks, req.WarmupTasks = []kmsg.TaskIDs{}, []kmsg.TaskIDs{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -141,14 +150,29 @@ func (g *group) heartbeat(ctx context.Context) error {
 		g.endpointNo = resp.EndpointInformationEpoch
 		g.cfg.app.heard(g.cfg, resp)
 	}
-	if resp.ActiveTasks != nil {
-		g.target = nil
-		for _, t := range resp.ActiveTasks {
-			g.target = append(g.target, t.Partitions...)
+	g.tellEvery = time.Duration(resp.TaskOffsetIntervalMillis) * time.Millisecond
+	for _, x := range []struct {
+		from []kmsg.TaskIDs
+		to   *[]int32
+	}{{resp.ActiveTasks, &g.target}, {resp.StandbyTasks, &g.copies}, {resp.WarmupTasks, &g.warmups}} {
+		if x.from != nil { // nil means no change
+			*x.to = nil
+			for _, t := range x.from {
+				*x.to = append(*x.to, t.Partitions...)
+			}
+			g.targetNo++
 		}
-		g.targetNo++
 	}
 	return nil
+}
+
+func taskIDs(ps []int32) []kmsg.TaskIDs {
+	if len(ps) == 0 {
+		return []kmsg.TaskIDs{}
+	}
+	t := kmsg.NewTaskIDs()
+	t.SubtopologyID, t.Partitions = subtopology, ps
+	return []kmsg.TaskIDs{t}
 }
 
 func (g *group) loop(ctx context.Context) {
@@ -180,11 +204,26 @@ func (g *group) assignment() (target []int32, no int, err error) {
 	return g.target, g.targetNo, g.err
 }
 
+func (g *group) wanted() (copies, warmups []int32) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.copies), slices.Clone(g.warmups)
+}
+
+// reached notes how far the copy of a partition's state has got.
+func (g *group) reached(partition int32, offsets int64) {
+	g.mu.Lock()
+	g.offsets[partition] = offsets
+	g.mu.Unlock()
+}
+
 // holds tells the broker, at once, which partitions we now hold. A partition
 // must be off this list only after its last transaction has ended.
-func (g *group) holds(tasks map[int32]*task) {
+func (g *group) holds(tasks map[int32]*task, copies, warmups []int32) {
 	g.mu.Lock()
 	g.owned = slices.Sorted(maps.Keys(tasks))
+	g.ownCopies, g.ownWarmups = copies, warmups
+	maps.DeleteFunc(g.offsets, func(p int32, _ int64) bool { return !slices.Contains(copies, p) && !slices.Contains(warmups, p) })
 	g.tellAll = true
 	g.mu.Unlock()
 	select {

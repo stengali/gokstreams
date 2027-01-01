@@ -114,6 +114,12 @@ type Config struct {
 	// it may be lost at any time. Processes must not share one. When empty, the
 	// state is held in memory and is read back from Kafka at every start.
 	StateDir string
+	// Standbys is how many other processes keep a copy of each partition's state
+	// up to date, so that one of them can take over at once. That takes as many
+	// more processes, and their disk and network. It is a setting of the group
+	// in Kafka (streams.num.standby.replicas), made when a process starts and
+	// limited by the broker; zero leaves it alone.
+	Standbys int
 	// CacheBytes bounds the memory used to avoid disk reads, for all partitions
 	// together. Default 64 MB. The same amount again may go to decoded objects.
 	CacheBytes int64

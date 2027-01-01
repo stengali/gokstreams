@@ -46,6 +46,8 @@ var (
 	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers or letters")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	asking   = flag.Bool("ask", false, "ask the workers for totals over HTTP all the time (only for totals)")
+	standbys = flag.Int("standbys", 0, "warm copies of each partition")
+	newDisk  = flag.Bool("new-disk", false, "a worker that replaces another one starts with an empty disk")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
 	fnvKeys  = flag.Bool("fnv-keys", false, "spread input keys as Sarama-based programs do, not as Java does")
@@ -333,14 +335,18 @@ func (g *crew) spawn(i int) {
 	f, err := os.Create(filepath.Join(*logs, fmt.Sprintf("%s-%d.log", g.app, g.n)))
 	must(err)
 	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
-		"-crash", fmt.Sprint(*crash), "-job", *jobName, "-pace", fmt.Sprint(*pace)}, g.args...)...)
+		"-crash", fmt.Sprint(*crash), "-job", *jobName, "-pace", fmt.Sprint(*pace), "-standbys", fmt.Sprint(*standbys)}, g.args...)...)
 	if *asking {
 		c.Args = append(c.Args, "-listen", fmt.Sprintf("localhost:%d", g.port(i)))
 	}
 	if *service {
 		c.Args = append(c.Args, "-service", "-members", "2")
 	}
-	c.Env = append(os.Environ(), "STATE_DIR="+filepath.Join(*logs, fmt.Sprintf("state-%s-%d", g.app, i)))
+	dir := filepath.Join(*logs, fmt.Sprintf("state-%s-%d", g.app, i))
+	if *newDisk {
+		dir += fmt.Sprintf("-%d", g.n)
+	}
+	c.Env = append(os.Environ(), "STATE_DIR="+dir)
 	c.Stdout, c.Stderr = f, f
 	must(c.Start())
 	g.procs[i] = c

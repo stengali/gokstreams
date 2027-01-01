@@ -22,6 +22,7 @@ import (
 // can pass the question on.
 type App struct {
 	cfg   Config
+	id    string // of this process, among those of the group
 	stats stats
 
 	mu         sync.RWMutex
@@ -32,7 +33,7 @@ type App struct {
 
 // New prepares a program. Nothing happens until its Run is called.
 func New(cfg Config) *App {
-	return &App{cfg: cfg, tasks: map[int32]*task{}, elsewhere: map[int32]string{}}
+	return &App{cfg: cfg, id: uuid(), tasks: map[int32]*task{}, elsewhere: map[int32]string{}}
 }
 
 // NotHere says that this process does not have the state that was asked for.

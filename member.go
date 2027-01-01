@@ -57,6 +57,8 @@ type member struct {
 	bad     map[place]error   // records for the dead letter topic
 	pretend func(*kgo.Record) // takes the place of Kafka in a Tester
 
+	copies map[int32]*copyOf // state that is kept in case we have to take over
+
 	more      bool // merge has records left that are ready to go
 	inTxn     bool
 	produced  bool
@@ -68,7 +70,7 @@ type member struct {
 }
 
 func runMember(ctx context.Context, cfg *Config) error {
-	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, bad: map[place]error{}, restored: make(chan *task)}
+	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, bad: map[place]error{}, copies: map[int32]*copyOf{}, restored: make(chan *task)}
 	m.regroup, m.emptied = map[string]Processor{}, time.Now()
 	for name, p := range cfg.Regroup {
 		m.regroup[RegroupTopic(cfg.App, name)] = p
@@ -92,6 +94,11 @@ func runMember(ctx context.Context, cfg *Config) error {
 	}
 	m.cl = cl
 	m.g = newGroup(cl, cfg)
+	if cfg.Standbys > 0 {
+		if err := m.askForStandbys(ctx); err != nil {
+			cfg.Logf("could not ask Kafka for standby copies: %v", err)
+		}
+	}
 	hbCtx, stopHB := context.WithCancel(ctx)
 	hbDone := make(chan struct{})
 	go func() { m.g.loop(hbCtx); close(hbDone) }()
@@ -104,6 +111,13 @@ func runMember(ctx context.Context, cfg *Config) error {
 		if t.ready {
 			m.cfg.app.hide(t)
 			t.disk.close()
+		}
+	}
+
+	for _, c := range m.copies {
+		c.cancel()
+		if d := <-c.disk; d != nil {
+			d.close()
 		}
 	}
 
@@ -521,16 +535,36 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 		}
 	}
 	m.cl.RemoveConsumePartitions(drop)
+	copies, warmups := m.g.wanted()
+	passive := append(slices.Clone(copies), warmups...)
+	kept := map[int32]*disk{} // of copies that are to take over now
+	for p, c := range m.copies {
+		if !slices.Contains(passive, p) || slices.Contains(target, p) {
+			delete(m.copies, p)
+			c.cancel()
+			d := <-c.disk
+			if d != nil && slices.Contains(target, p) {
+				kept[p] = d
+			} else if d != nil {
+				d.close()
+			}
+		}
+	}
+	for _, p := range passive {
+		if m.copies[p] == nil && !slices.Contains(target, p) {
+			m.copies[p] = m.follow(ctx, p, len(passive)+len(target))
+		}
+	}
 	for _, p := range target {
 		if m.tasks[p] == nil {
-			t := &task{partition: p, of: len(target), late: map[lateKey]func() ([]byte, error){}}
+			t := &task{partition: p, disk: kept[p], of: len(target) + len(passive), late: map[lateKey]func() ([]byte, error){}}
 			var tctx context.Context
 			tctx, t.cancel = context.WithCancel(ctx)
 			m.tasks[p] = t
 			m.preparing.Go(func() { m.prepare(tctx, t) })
 		}
 	}
-	m.g.holds(m.tasks)
+	m.g.holds(m.tasks, copies, warmups)
 }
 
 // prepare rebuilds a task's state in the background, so that a partition that
@@ -602,13 +636,15 @@ func (m *member) activate() {
 // the rest is read. It is written to disk while reading: a restore that is cut
 // short goes on from there the next time.
 func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
-	t.disk, err = openDisk(m.cfg, t.partition, t.of)
-	if err != nil {
-		return 0, err
+	if t.disk == nil {
+		if t.disk, err = openDisk(m.cfg, t.partition, t.of); err != nil {
+			return 0, err
+		}
 	}
 	defer func() {
 		if err != nil {
 			t.disk.close()
+			t.disk = nil
 		}
 	}()
 	ask, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+10*time.Second)

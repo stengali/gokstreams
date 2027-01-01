@@ -61,6 +61,7 @@ func main() {
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
 	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers or letters")
 	listen := flag.String("listen", "", "answer questions about totals on this host:port")
+	standbys := flag.Int("standbys", 0, "how many warm copies of each partition")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
@@ -129,6 +130,7 @@ func main() {
 	}
 	app := gokstreams.New(gokstreams.Config{
 		Endpoint: *listen,
+		Standbys: *standbys,
 		Logf:     log.Printf,
 		Workers:  *members,
 		// The chaos test gives each worker its own directory, which a

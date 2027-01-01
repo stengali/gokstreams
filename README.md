@@ -193,6 +193,10 @@ err = tt.Restart() // forget everything but what Kafka would have
 
 - **Records that cannot be processed** go to `Config.DeadLetter`, if you set it. What
   the failed attempt had already changed or sent is undone first.
+- **Quick takeover:** with `Config.Standbys` set to 1, each partition's state is also
+  kept up to date on one other process. With 3 million keys, a worker that took
+  over from a killed one was ready 8 milliseconds after Kafka gave it the
+  partitions; reading everything back had taken 14 seconds.
 - **Metrics:** `app.Stats()`, or the [metrics](metrics) package for Prometheus.
 - **Tracing, TLS, logins:** `Config.Client` takes options of the
   [franz-go](https://github.com/twmb/franz-go) Kafka client. With its OpenTelemetry
@@ -267,6 +271,9 @@ Smaller runs, all with every total right:
 - **Asking for totals over HTTP**, from random workers while they were killed,
   frozen and stopped 16 times: in 5,284 answers no total ever went back, and at
   the end all 3,000 were right.
+- **Standby copies:** two runs with 10 and 14 kills and so on, where every new
+  worker started with an empty disk. With copies, half of all takeovers had nothing
+  to read back; without them, half had to read 830 changes or more.
 - **Bad records:** 96 among 18,000, each found out only after it had changed a
   total. With 9 kills and so on, all totals were right without them, and each was
   put aside exactly once.
@@ -296,8 +303,8 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   three-broker run.
 - Windows close when newer records arrive. In a partition that goes quiet, the
   last windows stay open.
-- A worker that takes over a partition it has no local copy of reads all of its
-  state back from Kafka first. There are no standby copies.
+- Without standby copies, a worker that takes over a partition it has no local copy
+  of reads all of its state back from Kafka first.
 - While a worker is gone and until Kafka notices, nobody can tell the state of its
   keys.
 - A global table is held in memory and read from the start each time.
