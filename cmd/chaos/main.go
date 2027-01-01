@@ -43,7 +43,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding or timers")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers or letters")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	asking   = flag.Bool("ask", false, "ask the workers for totals over HTTP all the time (only for totals)")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
@@ -100,6 +100,9 @@ func main() {
 	}
 	for _, g := range groups {
 		topics = append(topics, g.out())
+		if *jobName == "letters" {
+			topics = append(topics, g.out()+"-dead")
+		}
 	}
 	res, err := adm.CreateTopics(context.Background(), int32(*parts), int16(*copies), nil, topics...)
 	must(err)
@@ -193,6 +196,8 @@ func checkJob(topic string, want *truth) bool {
 		return checkJoin(topic)
 	case "regroup":
 		return checkRegroup(topic)
+	case "letters":
+		return checkLetters(topic)
 	case "sessions":
 		return checkSessions(topic)
 	case "sliding":

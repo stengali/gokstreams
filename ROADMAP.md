@@ -17,6 +17,9 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | Saved state per key, and ranges of keys | all |
 | State on local disk, larger than memory | Kafka Streams, Flink, Goka |
 | Read current state from outside, such as from an HTTP handler | Kafka Streams, Goka |
+| A test kit that runs without Kafka | Kafka Streams, Goka, Bytewax |
+| Metrics for Prometheus, tracing with OpenTelemetry | Kafka Streams, Flink, Goka |
+| Records that cannot be processed go to a topic of their own | Kafka Streams |
 | Runs inside a service or as a worker | Kafka Streams, Goka |
 | Fixed and overlapping windows, grace period, late records handed to you | Kafka Streams, Flink, Quix Streams |
 | Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
@@ -32,9 +35,6 @@ and an example. Nothing below that heading should be relied on. There are no dat
 
 | Feature | Seen in |
 | --- | --- |
-| A test kit that runs without Kafka | Kafka Streams, Goka, Bytewax |
-| Metrics and tracing | Kafka Streams, Flink, Goka |
-| Records that cannot be processed go to a topic of their own | Kafka Streams |
 | Warm copies of the state on other workers | Kafka Streams |
 | Typed messages: JSON, Avro, Protobuf, with a schema registry (separate module) | Kafka Streams, Quix Streams |
 | Results into Apache Iceberg tables, if that can be exactly-once (separate module) | Flink, RisingWave, Arroyo |

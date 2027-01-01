@@ -21,7 +21,8 @@ import (
 // the processes know of each other who has which, so that the one that was asked
 // can pass the question on.
 type App struct {
-	cfg Config
+	cfg   Config
+	stats stats
 
 	mu         sync.RWMutex
 	tasks      map[int32]*task

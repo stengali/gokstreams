@@ -178,6 +178,27 @@ which address, so that your handler can pass the question on. Open windows,
 sessions and sketches can be looked at too.
 [examples/inside-service](examples/inside-service) does this over HTTP.
 
+## Testing your own code
+
+`NewTester` runs the same processing without Kafka, in a unit test:
+
+```go
+tt, err := gokstreams.NewTester(config, 1)
+err = tt.Send(&kgo.Record{Topic: "orders", Key: []byte("ann"), Value: []byte("3")})
+results := tt.Read("order-counts")
+err = tt.Restart() // forget everything but what Kafka would have
+```
+
+## Running it
+
+- **Records that cannot be processed** go to `Config.DeadLetter`, if you set it. What
+  the failed attempt had already changed or sent is undone first.
+- **Metrics:** `app.Stats()`, or the [metrics](metrics) package for Prometheus.
+- **Tracing, TLS, logins:** `Config.Client` takes options of the
+  [franz-go](https://github.com/twmb/franz-go) Kafka client. With its OpenTelemetry
+  plugin, results carry on the trace of the record they came from
+  ([examples/tracing](examples/tracing)).
+
 ## How it is tested
 
 `cmd/chaos` writes input while it kills workers with `kill -9`, freezes them
@@ -246,6 +267,9 @@ Smaller runs, all with every total right:
 - **Asking for totals over HTTP**, from random workers while they were killed,
   frozen and stopped 16 times: in 5,284 answers no total ever went back, and at
   the end all 3,000 were right.
+- **Bad records:** 96 among 18,000, each found out only after it had changed a
+  total. With 9 kills and so on, all totals were right without them, and each was
+  put aside exactly once.
 - **Regrouping:** two groups, 44,800 records regrouped and totalled, 30 kills,
   freezes, stops and crashes. The group without transactions failed.
 - **Global table:** 10,800 records looked up, 9 kills and so on. Same verdicts.

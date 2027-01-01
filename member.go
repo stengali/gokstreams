@@ -22,6 +22,7 @@ type task struct {
 	stores    map[string]*store
 	ids       map[string]topicID                 // of the changelogs, by store
 	late      map[lateKey]func() ([]byte, error) // results to send at commit
+	saved     map[string]int64                   // next as of the last commit
 	next      map[string]int64                   // next input offset to process, per topic
 
 	// Only with several inputs: records wait here to be taken in time order.
@@ -31,6 +32,7 @@ type task struct {
 	paused  map[string]bool
 	arrived time.Time
 
+	behind   atomic.Int64
 	views    sync.WaitGroup // looks at the state that are going on
 	applying sync.RWMutex   // held while a commit goes to disk
 
@@ -52,6 +54,9 @@ type member struct {
 	emptied time.Time // when regroup topics were last emptied
 	seen    int       // last assignment number acted on
 
+	bad     map[place]error   // records for the dead letter topic
+	pretend func(*kgo.Record) // takes the place of Kafka in a Tester
+
 	more      bool // merge has records left that are ready to go
 	inTxn     bool
 	produced  bool
@@ -63,22 +68,21 @@ type member struct {
 }
 
 func runMember(ctx context.Context, cfg *Config) error {
-	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, restored: make(chan *task)}
+	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, bad: map[place]error{}, restored: make(chan *task)}
 	m.regroup, m.emptied = map[string]Processor{}, time.Now()
 	for name, p := range cfg.Regroup {
 		m.regroup[RegroupTopic(cfg.App, name)] = p
 	}
-	opts := []kgo.Opt{
-		kgo.SeedBrokers(cfg.Brokers...),
+	opts := append(cfg.connect(),
 		kgo.MaxVersions(versions()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.KeepControlRecords(), // they tell how far an input has been read
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{}),
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()), // a lost position is an error, never a silent skip
 		kgo.RecordPartitioner(newPartitioner()),
-		kgo.ProducerLinger(5 * time.Millisecond),
-		kgo.FetchMaxWait(200 * time.Millisecond),
-	}
+		kgo.ProducerLinger(5*time.Millisecond),
+		kgo.FetchMaxWait(200*time.Millisecond),
+	)
 	if cfg.Guarantee == ExactlyOnce {
 		opts = append(opts, kgo.TransactionalID(m.txnID), kgo.TransactionTimeout(cfg.TxnTimeout))
 	}
@@ -153,8 +157,18 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 			}
 			return fmt.Errorf("fetch %s/%d: %w", fe.Topic, fe.Partition, fe.Err)
 		}
-		if err := m.take(fs); err != nil {
+		if err := m.take(fs); err == errUndo {
+			if err := m.undo(ctx); err != nil {
+				return err
+			}
+			continue
+		} else if err != nil {
 			return err
+		}
+		for _, t := range m.tasks {
+			if t.ready {
+				t.measure()
+			}
 		}
 		if err := m.tick(); err != nil {
 			return err
@@ -283,7 +297,7 @@ func (m *member) tick() error {
 			if err := m.begin(); err != nil {
 				return err
 			}
-			if err := m.cfg.Tick(&Context{t, m, now}, now); err != nil {
+			if err := m.cfg.Tick(&Context{t, m, now, nil}, now); err != nil {
 				return fmt.Errorf("tick of partition %d: %w", t.partition, err)
 			}
 		}
@@ -311,10 +325,13 @@ func (m *member) process(t *task, r *kgo.Record) error {
 			fn = p
 		}
 	}
-	if err := fn(&Context{t, m, r.Timestamp}, r); err != nil {
+	if err := m.try(fn, &Context{t, m, r.Timestamp, r.Context}, r); err == errUndo {
+		return err
+	} else if err != nil {
 		return fmt.Errorf("process %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
 	}
 	t.next[r.Topic] = r.Offset + 1
+	m.cfg.app.stats.processed.Add(1)
 	m.move(r.Topic, r.Partition, r.Offset+1)
 	return nil
 }
@@ -329,6 +346,10 @@ func (m *member) move(topic string, partition int32, next int64) {
 
 func (m *member) produce(r *kgo.Record) {
 	m.produced = true
+	if m.pretend != nil {
+		m.pretend(r)
+		return
+	}
 	m.cl.Produce(context.Background(), r, func(r *kgo.Record, err error) {
 		if err != nil {
 			err = fmt.Errorf("produce to %s: %w", r.Topic, err)
@@ -342,6 +363,7 @@ func (m *member) commit(ctx context.Context) error {
 	if !m.inTxn {
 		return nil
 	}
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout)
 	defer cancel()
 	eos := m.cfg.Guarantee == ExactlyOnce
@@ -388,6 +410,8 @@ func (m *member) commit(ctx context.Context) error {
 		}
 	}
 	m.cfg.Hook("after-commit")
+	m.cfg.app.stats.commits.Add(1)
+	m.cfg.app.stats.commitNanos.Add(int64(time.Since(start)))
 	for _, t := range m.tasks {
 		if !t.ready {
 			continue
@@ -395,7 +419,12 @@ func (m *member) commit(ctx context.Context) error {
 		if err := m.keep(t); err != nil {
 			return fmt.Errorf("local state: %w", err)
 		}
+		t.saved = maps.Clone(t.next)
 	}
+	maps.DeleteFunc(m.bad, func(at place, _ error) bool {
+		t := m.tasks[at.partition]
+		return t == nil || t.saved[at.topic] > at.offset
+	})
 	m.emptyRegroup()
 	m.inTxn = false
 	m.dirty = map[string]map[int32]int64{}
@@ -508,8 +537,11 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 // cannot be rebuilt yet never holds up the partitions that can.
 func (m *member) prepare(ctx context.Context, t *task) {
 	start := time.Now()
+	m.cfg.app.stats.restoring.Add(1)
+	defer m.cfg.app.stats.restoring.Add(-1)
 	for {
 		n, err := m.restore(ctx, t)
+		m.cfg.app.stats.restored.Add(int64(n))
 		if err == nil {
 			m.cfg.Logf("partition %d: read back %d changes in %v, continuing at %v", t.partition, n, time.Since(start).Round(time.Millisecond), t.next)
 			select {
@@ -541,11 +573,7 @@ func (m *member) activate() {
 				continue
 			}
 			add := map[string]map[int32]kgo.Offset{}
-			for _, topic := range m.cfg.inputs {
-				o := kgo.NewOffset().AtStart()
-				if t.next[topic] > 0 {
-					o = kgo.NewOffset().At(t.next[topic])
-				}
+			for topic, o := range t.positions() {
 				add[topic] = map[int32]kgo.Offset{t.partition: o}
 			}
 			t.ready, t.arrived = true, time.Now()
@@ -589,7 +617,7 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 	if err != nil {
 		return 0, err
 	}
-	t.next, t.fetched = next, maps.Clone(next)
+	t.next, t.fetched, t.saved = next, maps.Clone(next), maps.Clone(next)
 	for topic, o := range next {
 		t.fetched[topic] = max(o, 0) // -1 means nothing saved yet
 	}
@@ -644,12 +672,11 @@ func (m *member) readChangelog(ctx context.Context, t *task, s *store, topic str
 	if err != nil || at >= end {
 		return 0, err
 	}
-	rc, err := kgo.NewClient(
-		kgo.SeedBrokers(m.cfg.Brokers...),
+	rc, err := kgo.NewClient(append(m.cfg.connect(),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.KeepControlRecords(), // transaction markers show how far we have read
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {t.partition: kgo.NewOffset().At(at)}}),
-	)
+	)...)
 	if err != nil {
 		return 0, err
 	}

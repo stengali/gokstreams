@@ -63,6 +63,25 @@ type Config struct {
 	// process holds all the latest values in memory. See Context.Global.
 	Global []string
 
+	// DeadLetter, if set, is a topic for records that cannot be processed. When
+	// Process returns an error or panics, everything since the last commit is
+	// undone and done again without that record, which goes there instead, in
+	// the same transaction. Headers say where it came from and what went wrong,
+	// under the names that Java Kafka Streams uses. Nothing that Process did
+	// with the record remains.
+	//
+	// Without it, an error makes the worker start over and meet the record
+	// again, until the program is changed; a panic ends the process.
+	//
+	// Undoing takes some milliseconds. If bad records are common, recognise them
+	// before changing any state and call Context.DeadLetter, which costs nothing.
+	DeadLetter string
+
+	// Client has more options for the connections to Kafka, such as kgo.SASL,
+	// kgo.DialTLSConfig or kgo.WithHooks. What the library needs to set itself
+	// takes precedence.
+	Client []kgo.Opt
+
 	// Endpoint is where other processes of this App can reach this one, as
 	// host:port. Only needed to find state with App.View, see NotHere. The
 	// library passes it on and never connects to it.
@@ -107,9 +126,30 @@ type Config struct {
 
 // Context is what a Processor sees: the stores of its task, and a way to emit.
 type Context struct {
-	t  *task
-	m  *member
-	at time.Time // of the record being processed
+	t   *task
+	m   *member
+	at  time.Time // of the record being processed
+	ctx context.Context
+}
+
+// Context is the one that the record being processed came with. Hooks of the Kafka
+// client put tracing information in it, and results that are emitted carry it on.
+func (c *Context) Context() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+// DeadLetter sends r to Config.DeadLetter, saying why.
+func (c *Context) DeadLetter(r *kgo.Record, why error) {
+	if c.m.cfg.DeadLetter == "" {
+		panic("gokstreams: Config.DeadLetter is not set")
+	}
+	c.m.cfg.app.stats.deadLetters.Add(1)
+	d := deadLetter(r, why)
+	d.Topic, d.Context = c.m.cfg.DeadLetter, c.ctx
+	c.EmitRecord(d)
 }
 
 func (c *Context) store(name string) *store {
@@ -152,6 +192,10 @@ func (c *Context) Emit(topic string, key, value []byte) {
 // Partition is ignored.
 func (c *Context) EmitRecord(r *kgo.Record) {
 	r.Partition = byKey
+	if r.Context == nil {
+		r.Context = c.ctx
+	}
+	c.m.cfg.app.stats.emitted.Add(1)
 	c.m.produce(r)
 }
 
@@ -193,8 +237,38 @@ func Run(ctx context.Context, cfg Config) error { return New(cfg).Run(ctx) }
 func (a *App) Run(ctx context.Context) error {
 	cfg := a.cfg
 	cfg.app = a
-	if len(cfg.Brokers) == 0 || cfg.App == "" || len(cfg.Inputs) == 0 || cfg.Process == nil {
-		return errors.New("gokstreams: Brokers, App, Inputs and Process are required")
+	if len(cfg.Brokers) == 0 {
+		return errors.New("gokstreams: Brokers is required")
+	}
+	if err := cfg.prepare(); err != nil {
+		return err
+	}
+	if len(cfg.Global) > 0 {
+		cfg.global = newGlobals(cfg.Global)
+		loading := make(chan struct{})
+		loadCtx, stop := context.WithCancel(ctx)
+		defer func() { stop(); <-loading }()
+		go func() { defer close(loading); cfg.global.run(loadCtx, &cfg) }()
+		select {
+		case <-cfg.global.complete:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	cfg.cache = pebble.NewCache(cfg.CacheBytes)
+	defer cfg.cache.Unref()
+	var wg sync.WaitGroup
+	for range max(1, cfg.Workers) {
+		wg.Go(func() { runWorker(ctx, &cfg) })
+	}
+	wg.Wait()
+	return nil
+}
+
+// prepare checks the settings and fills in defaults.
+func (cfg *Config) prepare() error {
+	if cfg.App == "" || len(cfg.Inputs) == 0 || cfg.Process == nil {
+		return errors.New("gokstreams: App, Inputs and Process are required")
 	}
 	if cfg.CommitEvery == 0 {
 		cfg.CommitEvery = 100 * time.Millisecond
@@ -231,28 +305,9 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		cfg.inputs = append(cfg.inputs, RegroupTopic(cfg.App, name))
 	}
-	if len(cfg.Global) > 0 {
-		cfg.global = newGlobals(cfg.Global)
-		loading := make(chan struct{})
-		loadCtx, stop := context.WithCancel(ctx)
-		defer func() { stop(); <-loading }()
-		go func() { defer close(loading); cfg.global.run(loadCtx, &cfg) }()
-		select {
-		case <-cfg.global.complete:
-		case <-ctx.Done():
-			return nil
-		}
-	}
 	if cfg.CacheBytes == 0 {
 		cfg.CacheBytes = 64 << 20
 	}
-	cfg.cache = pebble.NewCache(cfg.CacheBytes)
-	defer cfg.cache.Unref()
-	var wg sync.WaitGroup
-	for range max(1, cfg.Workers) {
-		wg.Go(func() { runWorker(ctx, &cfg) })
-	}
-	wg.Wait()
 	return nil
 }
 
@@ -263,6 +318,7 @@ func runWorker(ctx context.Context, cfg *Config) {
 		if ctx.Err() != nil {
 			return
 		}
+		cfg.app.stats.failures.Add(1)
 		cfg.Logf("member failed, starting over as a new one: %v", err)
 		select {
 		case <-ctx.Done():
@@ -270,6 +326,11 @@ func runWorker(ctx context.Context, cfg *Config) {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// connect has the options that all connections share.
+func (c *Config) connect() []kgo.Opt {
+	return append(slices.Clone(c.Client), kgo.SeedBrokers(c.Brokers...))
 }
 
 const byKey = int32(-1)
