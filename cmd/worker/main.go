@@ -58,7 +58,8 @@ func main() {
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
-	job := flag.String("job", "totals", "totals or sketches")
+	job := flag.String("job", "totals", "totals, sketches, windows, join or table")
+	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
 	log.SetFlags(log.Lmicroseconds)
@@ -72,6 +73,27 @@ func main() {
 	if *job == "sketches" {
 		process, stores = sketches(*out), sketchStores
 	}
+	if *job == "windows" {
+		process, stores = windows(*out), []string{"windows"}
+	}
+	inputs := []string{*in}
+	switch *job {
+	case "join":
+		inputs = append(inputs, *in+"-right")
+		process, stores = joinStreams(*in, inputs[1], *out), []string{"waiting"}
+	case "table":
+		inputs = append(inputs, *in+"-right")
+		process, stores = joinTable(*in, inputs[1], *out), []string{"table"}
+	}
+	if *pace > 0 {
+		fast, n := process, 0
+		process = func(c *gokstreams.Context, r *kgo.Record) error {
+			if n++; n%100 == 0 {
+				time.Sleep(*pace)
+			}
+			return fast(c, r)
+		}
+	}
 	if *service {
 		stopped := make(chan struct{})
 		defer func() { <-stopped; log.Print("service and totals both stopped cleanly") }()
@@ -80,7 +102,7 @@ func main() {
 	err := gokstreams.Run(ctx, gokstreams.Config{
 		Logf:    log.Printf,
 		Workers: *members,
-		Brokers: strings.Split(*broker, ","), App: *app, Inputs: []string{*in}, Stores: stores, TxnTimeout: *txn, Guarantee: g,
+		Brokers: strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
 		Process: process,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {

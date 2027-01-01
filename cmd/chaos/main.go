@@ -40,7 +40,9 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals or sketches")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join or table")
+	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
+	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
 	logs     = flag.String("logs", "/tmp/chaos-logs", "")
@@ -59,7 +61,7 @@ func main() {
 		want := recount()
 		ok := true
 		for _, t := range flag.Args()[1:] {
-			ok = check(t, want) && ok
+			ok = checkJob(t, want) && ok
 		}
 		if !ok {
 			os.Exit(1)
@@ -78,6 +80,9 @@ func main() {
 		groups = append(groups, &crew{app: fmt.Sprintf("%s-unsafe-%d", *in, i), args: []string{"-unsafe"}})
 	}
 	topics := []string{*in}
+	if twoInputs() {
+		topics = append(topics, *in+"-right")
+	}
 	for _, g := range groups {
 		topics = append(topics, g.out())
 	}
@@ -86,6 +91,11 @@ func main() {
 	must(res.Error())
 	must(os.MkdirAll(*logs, 0o755))
 
+	d := time.Duration(*seconds) * time.Second
+	if *prefill {
+		feed(d)
+		log.Printf("input written, starting the workers")
+	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, g := range groups {
@@ -94,7 +104,11 @@ func main() {
 			wg.Go(func() { g.hurt(stop) })
 		}
 	}
-	feed(time.Duration(*seconds) * time.Second)
+	if *prefill {
+		time.Sleep(d)
+	} else {
+		feed(d)
+	}
 	close(stop)
 	wg.Wait()
 	log.Printf("input done, violence over; waiting for the groups to catch up")
@@ -115,12 +129,7 @@ func main() {
 			log.Printf("  %v", err)
 			ok = false
 		}
-		good := false
-		if *jobName == "sketches" {
-			good = checkSketches(g.out())
-		} else {
-			good = check(g.out(), want)
-		}
+		good := checkJob(g.out(), want)
 		if len(g.args) == 0 {
 			ok = ok && good
 		} else if good {
@@ -130,6 +139,35 @@ func main() {
 	if !ok {
 		os.Exit(1)
 	}
+}
+
+func twoInputs() bool { return *jobName == "join" || *jobName == "table" }
+
+func checkJob(topic string, want *truth) bool {
+	switch *jobName {
+	case "sketches":
+		return checkSketches(topic)
+	case "join":
+		return checkJoin(topic)
+	case "table":
+		return checkTable(topic)
+	case "windows":
+		return checkWindows(topic, strings.HasSuffix(topic, "-java"))
+	}
+	return check(topic, want)
+}
+
+// outOfOrder is how long ago a record claims to have happened: mostly a moment,
+// sometimes longer than the windows are kept open.
+func outOfOrder() time.Duration {
+	ms := rand.IntN(2000)
+	switch x := rand.IntN(100); {
+	case x < 2:
+		ms = rand.IntN(10000)
+	case x < 10:
+		ms = rand.IntN(4000)
+	}
+	return -time.Duration(ms) * time.Millisecond
 }
 
 // feed writes transactions of random numbers. One in ten is taken back
@@ -164,11 +202,15 @@ func feedUntil(end time.Time, tick <-chan time.Time) error {
 		commit := rand.IntN(10) > 0
 		var failed kgo.FirstErrPromise
 		for range batch {
+			topic := *in
+			if twoInputs() && rand.IntN(2) == 0 {
+				topic += "-right"
+			}
 			v := rand.Int64N(1000)
 			if !commit {
 				v = 1_000_000_000
 			}
-			cl.Produce(ctx, &kgo.Record{Topic: *in, Key: fmt.Appendf(nil, "key-%d", rand.IntN(*keys)), Value: strconv.AppendInt(nil, v, 10)}, failed.Promise())
+			cl.Produce(ctx, &kgo.Record{Topic: topic, Timestamp: time.Now().Add(outOfOrder()), Key: fmt.Appendf(nil, "key-%d", rand.IntN(*keys)), Value: strconv.AppendInt(nil, v, 10)}, failed.Promise())
 		}
 		if err := failed.Err(); err != nil {
 			return err
@@ -208,7 +250,7 @@ func (g *crew) spawn(i int) {
 	f, err := os.Create(filepath.Join(*logs, fmt.Sprintf("%s-%d.log", g.app, g.n)))
 	must(err)
 	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
-		"-crash", fmt.Sprint(*crash), "-job", *jobName}, g.args...)...)
+		"-crash", fmt.Sprint(*crash), "-job", *jobName, "-pace", fmt.Sprint(*pace)}, g.args...)...)
 	if *service {
 		c.Args = append(c.Args, "-service", "-members", "2")
 	}
@@ -264,7 +306,7 @@ func (g *crew) hurt(stop chan struct{}) {
 	}
 }
 
-func (g *crew) catchUp(adm *kadm.Client, last map[int32]int64) error {
+func (g *crew) catchUp(adm *kadm.Client, last map[string]map[int32]int64) error {
 	var behind int64
 	for end := time.Now().Add(*patience); time.Now().Before(end); time.Sleep(time.Second) {
 		os, err := adm.FetchOffsets(context.Background(), g.app)
@@ -272,9 +314,11 @@ func (g *crew) catchUp(adm *kadm.Client, last map[int32]int64) error {
 			continue
 		}
 		behind = 0
-		for p, l := range last {
-			o, _ := os.Lookup(*in, p)
-			behind += max(0, l+1-o.At)
+		for topic, ps := range last {
+			for p, l := range ps {
+				o, _ := os.Lookup(topic, p)
+				behind += max(0, l+1-o.At)
+			}
 		}
 		if behind == 0 {
 			return nil
@@ -294,13 +338,13 @@ func (g *crew) stopAll() {
 
 // truth is a straight recount of the input, sharing no code with the library.
 type truth struct {
-	history map[string][]string // per key, the total after each record
-	last    map[int32]int64     // last real record per partition
+	history map[string][]string        // per key, the total after each record
+	last    map[string]map[int32]int64 // last real record per input partition
 	records int
 }
 
 func recount() *truth {
-	t := &truth{history: map[string][]string{}, last: map[int32]int64{}}
+	t := &truth{history: map[string][]string{}, last: map[string]map[int32]int64{*in: {}}}
 	type st struct{ n, sum, h int64 }
 	now := map[string]st{}
 	read(*in, func(r *kgo.Record) {
@@ -310,9 +354,13 @@ func recount() *truth {
 		s = st{s.n + 1, s.sum + v, s.h*31 + v}
 		now[string(r.Key)] = s
 		t.history[string(r.Key)] = append(t.history[string(r.Key)], fmt.Sprintf("%d,%d,%d", s.n, s.sum, s.h))
-		t.last[r.Partition] = r.Offset
+		t.last[*in][r.Partition] = r.Offset
 		t.records++
 	})
+	if twoInputs() {
+		t.last[*in+"-right"] = map[int32]int64{}
+		read(*in+"-right", func(r *kgo.Record) { t.last[*in+"-right"][r.Partition] = r.Offset })
+	}
 	return t
 }
 
