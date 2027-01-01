@@ -5,12 +5,16 @@
 //	go run ./cmd/crash -brokers localhost:9092
 //	go run ./cmd/crash -brokers localhost:9092 -naive   # must fail
 //
-// It keeps the tables on the local disk with a SQLite catalog.
+// It keeps the tables on the local disk with a SQLite catalog. For a REST catalog
+// and object storage give its address and what else iceberg-go has to know:
+//
+//	-catalog http://localhost:8181 -props s3.endpoint=http://localhost:8333,s3.region=us-east-1
 package main
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -30,7 +34,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	ice "github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	_ "github.com/apache/iceberg-go/catalog/rest"
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
+	_ "github.com/apache/iceberg-go/io/gocloud"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stengali/gokstreams/iceberg"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -44,6 +50,8 @@ var (
 	length  = flag.Duration("for", 40*time.Second, "how long to write and crash")
 	rate    = flag.Int("rate", 3000, "records per second")
 	naive   = flag.Bool("naive", false, "keep the position in Kafka instead of in the table")
+	rest    = flag.String("catalog", "", "address of a REST catalog, instead of a local one")
+	props   = flag.String("props", "", "its properties, name=value,name=value")
 	worker  = flag.String("worker", "", "internal: log or latest")
 	topic   = flag.String("topic", "", "internal")
 )
@@ -66,6 +74,15 @@ func main() {
 }
 
 func open(ctx context.Context) (catalog.Catalog, error) {
+	if *rest != "" {
+		p := ice.Properties{"type": "rest", "uri": *rest}
+		for _, kv := range strings.Split(*props, ",") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				p[k] = v
+			}
+		}
+		return catalog.Load(ctx, "crash", p)
+	}
 	db, err := sql.Open(sqliteshim.ShimName, "file:"+*dir+"/catalog.db?_busy_timeout=10000&_journal_mode=WAL")
 	if err != nil {
 		return nil, err
@@ -179,7 +196,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.CreateNamespace(ctx, catalog.ToIdentifier("crash"), nil); err != nil {
+	if err := c.CreateNamespace(ctx, catalog.ToIdentifier("crash"), nil); err != nil && !errors.Is(err, catalog.ErrNamespaceAlreadyExists) {
 		return err
 	}
 	str, long, num := ice.PrimitiveTypes.String, ice.PrimitiveTypes.Int64, ice.PrimitiveTypes.Int32
@@ -385,7 +402,7 @@ type proc struct {
 }
 
 func (p *proc) start() {
-	args := []string{"-worker", p.job, "-topic", *topic, "-dir", *dir, "-brokers", *brokers}
+	args := []string{"-worker", p.job, "-topic", *topic, "-dir", *dir, "-brokers", *brokers, "-catalog", *rest, "-props", *props}
 	if *naive {
 		args = append(args, "-naive")
 	}

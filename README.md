@@ -345,8 +345,12 @@ the rows, so nothing is missing or there twice after a crash.
 Its crash test (`iceberg/cmd/crash`) kills and freezes workers in the middle of
 commits. In the last run of 85,200 records every row was right, and Iceberg's own
 Java reader saw the same rows. A copy that saves its position in Kafka instead failed
-that test with 331 rows doubled. Tested with a SQL catalog and files on local disk;
-not yet with a cloud catalog or object storage.
+that test with 331 rows doubled. That was with a SQL catalog and files on local disk.
+
+It also passes with a REST catalog and S3-style storage (Iceberg's own REST test
+server and SeaweedFS): 182,100 records while workers were killed 23 times and
+frozen 13 times, and while the storage and the catalog stopped answering for 8
+seconds twice each. Not yet tested with Amazon S3 itself or a cloud catalog.
 
 ## Testing your own code
 
