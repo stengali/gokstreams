@@ -114,3 +114,48 @@ func TestTester(t *testing.T) {
 		t.Fatal("expected an error, and nothing else")
 	}
 }
+
+type order struct{ Cents int }
+
+func TestTyped(t *testing.T) {
+	sums := &gokstreams.Table[order]{Store: "sums", Codec: gokstreams.JSON[order]()}
+	outage := true
+	tt, err := gokstreams.NewTester(gokstreams.Config{App: "a", Inputs: []string{"in"}, Stores: []string{"sums"}, DeadLetter: "dead",
+		Process: gokstreams.Typed(gokstreams.JSON[order](), func(c *gokstreams.Context, r *kgo.Record, o order) error {
+			sum, _, err := sums.Get(c, r.Key)
+			if err != nil {
+				return err
+			}
+			sum.Cents += o.Cents
+			if err := sums.Put(c, r.Key, sum); err != nil {
+				return err
+			}
+			if sum.Cents == 42 && outage {
+				return fmt.Errorf("the other service is down: %w", gokstreams.ErrTryAgain)
+			}
+			return sums.Codec.Emit(c, "out", r.Key, sum)
+		})}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tt.Close()
+	send := func(v string) error { return tt.Send(&kgo.Record{Topic: "in", Key: []byte("k"), Value: []byte(v)}) }
+	for _, v := range []string{`{"Cents": 40}`, `{"Cents": "x"}`} {
+		if err := send(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := send(`{"Cents": 2}`); !errors.Is(err, gokstreams.ErrTryAgain) {
+		t.Fatal(err)
+	}
+	outage = false
+	if err := send(`{"Cents": 2}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := show(tt.Read("out")); got != `k={"Cents":40} k={"Cents":42} ` {
+		t.Fatal(got)
+	}
+	if got := show(tt.Read("dead")); got != `k={"Cents": "x"} ` {
+		t.Fatal(got)
+	}
+}

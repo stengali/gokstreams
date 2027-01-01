@@ -1,6 +1,6 @@
 module github.com/stengali/gokstreams
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/apache/datasketches-go v0.3.0

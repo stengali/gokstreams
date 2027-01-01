@@ -46,7 +46,7 @@ func (m *member) try(fn Processor, c *Context, r *kgo.Record) (err error) {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("panic: %v", p)
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrTryAgain) {
 			m.cfg.Logf("%s/%d@%d goes to %s: %v", r.Topic, r.Partition, r.Offset, m.cfg.DeadLetter, err)
 			m.bad[at] = err
 			err = errUndo

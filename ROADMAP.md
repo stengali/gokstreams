@@ -18,6 +18,7 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | State on local disk, larger than memory | Kafka Streams, Flink, Goka |
 | Read current state from outside, such as from an HTTP handler | Kafka Streams, Goka |
 | Warm copies of the state on other workers | Kafka Streams |
+| Typed messages: JSON, Avro, Protobuf, with a schema registry (separate module) | Kafka Streams, Quix Streams |
 | A test kit that runs without Kafka | Kafka Streams, Goka, Bytewax |
 | Metrics for Prometheus, tracing with OpenTelemetry | Kafka Streams, Flink, Goka |
 | Records that cannot be processed go to a topic of their own | Kafka Streams |
@@ -36,7 +37,6 @@ and an example. Nothing below that heading should be relied on. There are no dat
 
 | Feature | Seen in |
 | --- | --- |
-| Typed messages: JSON, Avro, Protobuf, with a schema registry (separate module) | Kafka Streams, Quix Streams |
 | Results into Apache Iceberg tables, if that can be exactly-once (separate module) | Flink, RisingWave, Arroyo |
 | Patterns of events: this, then that, within five minutes (separate package) | Flink CEP, Varpulis |
 

@@ -178,6 +178,18 @@ which address, so that your handler can pass the question on. Open windows,
 sessions and sketches can be looked at too.
 [examples/inside-service](examples/inside-service) does this over HTTP.
 
+## Messages and state with types
+
+`Typed` decodes each record before your function gets it, and `Table` is a store
+with values of one type. Both use a `Codec`: `JSON` is included, and the module
+[registry](registry) has Avro, Protobuf and JSON with a Confluent compatible schema
+registry, tested with Apicurio Registry 3.4.
+
+```go
+orders := gokstreams.JSON[Order]()
+Process: gokstreams.Typed(orders, func(c *gokstreams.Context, r *kgo.Record, o Order) error {
+```
+
 ## Testing your own code
 
 `NewTester` runs the same processing without Kafka, in a unit test:
