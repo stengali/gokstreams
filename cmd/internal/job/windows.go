@@ -28,3 +28,11 @@ var Pairs = &gokstreams.Object[*Pair]{
 		return &Pair{n, sum}, nil
 	},
 }
+
+const (
+	SessionGap   = time.Second
+	SessionGrace = 3 * time.Second
+	SlidingSize  = 2 * time.Second
+	SlidingGrace = 3 * time.Second
+	QuietFor     = 1500 * time.Millisecond
+)

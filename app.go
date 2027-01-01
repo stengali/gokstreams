@@ -61,6 +61,12 @@ type Config struct {
 	// process holds all the latest values in memory. See Context.Global.
 	Global []string
 
+	// Tick, if set, is called about every TickEvery (default one second) by the
+	// clock on the wall, for each partition that has ever had a record. What
+	// it does to state and results is as safe as in Process.
+	Tick      func(c *Context, now time.Time) error
+	TickEvery time.Duration
+
 	inputs []string // Inputs and the topics of Regroup
 	global *globals
 
@@ -92,9 +98,9 @@ type Config struct {
 
 // Context is what a Processor sees: the stores of its task, and a way to emit.
 type Context struct {
-	t *task
-	m *member
-	r *kgo.Record // being processed
+	t  *task
+	m  *member
+	at time.Time // of the record being processed
 }
 
 func (c *Context) store(name string) *store {
@@ -111,7 +117,7 @@ func (c *Context) Get(store string, key []byte) []byte { return c.store(store).g
 // Put sets key in the named store; a nil value deletes it. The value must not be
 // changed afterwards.
 func (c *Context) Put(store string, key, value []byte) {
-	c.store(store).pending[string(key)] = value
+	c.store(store).pending.Set(string(key), value)
 }
 
 // Range calls fn for the keys from <= key < to of the named store, in order. Changes
@@ -130,7 +136,7 @@ func (c *Context) EmitAtCommit(topic string, key []byte, value func() ([]byte, e
 // Emit sends a result to an output topic, partitioned by key as Java does. It
 // carries the time of the record being processed.
 func (c *Context) Emit(topic string, key, value []byte) {
-	c.EmitRecord(&kgo.Record{Topic: topic, Timestamp: c.r.Timestamp, Key: key, Value: value})
+	c.EmitRecord(&kgo.Record{Topic: topic, Timestamp: c.at, Key: key, Value: value})
 }
 
 // EmitRecord is Emit for a record with headers or a time of its own. Its
@@ -178,6 +184,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.CommitEvery == 0 {
 		cfg.CommitEvery = 100 * time.Millisecond
+	}
+	if cfg.TickEvery == 0 {
+		cfg.TickEvery = time.Second
 	}
 	if cfg.TxnTimeout == 0 {
 		cfg.TxnTimeout = 10 * time.Second

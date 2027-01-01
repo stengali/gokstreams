@@ -126,6 +126,15 @@ perMinute := &gokstreams.Windowed[*sketch.Distinct]{
 }
 ```
 
+`Sessions` keeps one object per burst of activity, such as a visit to a web site,
+and joins two sessions when a late record closes the gap between them. `Sliding`
+looks back from every record, as in "payments in the last ten minutes, at each
+payment".
+
+`Timers` call you back at a set time, by the time in the records or, from
+`Config.Tick`, by the clock on the wall. They are saved like other state and go
+off exactly once: a reminder, or "this sensor has gone quiet".
+
 `JoinStreams` pairs records of two topics that happened close together. With
 `Unmatched` set it also reports each record that found no partner, once none can
 come any more: left and outer joins.
@@ -199,8 +208,17 @@ Smaller runs, all with every total right:
   | --- | --- | --- | --- |
   | Overlapping windows | 7,437 windows, 2,356 late arrivals | 25 | yes, on all windows |
   | Join of two streams | 241,777 pairs | 22 | yes, on all pairs |
+  | Sessions | 18,957 sessions, 385 late arrivals | 12 | on 18,871; see below |
+  | Sliding windows | 5,935 windows, 79 late arrivals | 13 | on 5,932; see below |
+  | Timers, both kinds | 13,199 | 15 | not run |
   | Outer join of two streams | 4,883 pairs, 17,463 without a partner | 27 | on the pairs; see below |
   | Join with a table | 15,228 records | 16 | not run |
+
+  The sessions that differ all come from records that arrive after a session has
+  closed but would still have touched it. Java reopens the closed session and
+  reports it a second time, longer; this library leaves it closed and starts a new
+  one. In 3 sliding windows Java left out a record that is within the window, but
+  had arrived after the earlier window ending at that record had closed.
 
   In the outer join, Java reported 872 records both in a pair and as having no
   partner. All 872 arrived more than the join's time span behind the newest
@@ -231,7 +249,6 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   names the blocked partition and the admin command that frees it. In testing,
   all totals were right after running those commands. It did not happen in the
   three-broker run.
-- There are no session windows.
 - Windows close when newer records arrive. In a partition that goes quiet, the
   last windows stay open.
 - A worker that takes over a partition it has no local copy of reads all of its

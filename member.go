@@ -45,8 +45,9 @@ type member struct {
 	txnID   string
 	tasks   map[int32]*task
 	regroup map[string]Processor // by topic
-	emptied time.Time            // when regroup topics were last emptied
-	seen    int                  // last assignment number acted on
+	ticked  time.Time
+	emptied time.Time // when regroup topics were last emptied
+	seen    int       // last assignment number acted on
 
 	more      bool // merge has records left that are ready to go
 	inTxn     bool
@@ -151,6 +152,9 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 		if err := m.take(fs); err != nil {
 			return err
 		}
+		if err := m.tick(); err != nil {
+			return err
+		}
 		if m.inTxn && time.Since(m.since) >= m.cfg.CommitEvery {
 			if err := m.commit(ctx); err != nil {
 				return err
@@ -251,14 +255,51 @@ func (m *member) merge(t *task) error {
 	return nil
 }
 
-func (m *member) process(t *task, r *kgo.Record) error {
-	if !m.inTxn {
-		if m.cfg.Guarantee == ExactlyOnce {
-			if err := m.cl.BeginTransaction(); err != nil {
-				return fmt.Errorf("begin: %w", err)
+func (m *member) begin() error {
+	if m.inTxn {
+		return nil
+	}
+	if m.cfg.Guarantee == ExactlyOnce {
+		if err := m.cl.BeginTransaction(); err != nil {
+			return fmt.Errorf("begin: %w", err)
+		}
+	}
+	m.inTxn, m.produced, m.since = true, false, time.Now()
+	return nil
+}
+
+func (m *member) tick() error {
+	now := time.Now()
+	if m.cfg.Tick == nil || now.Sub(m.ticked) < m.cfg.TickEvery {
+		return nil
+	}
+	m.ticked = now
+	for _, t := range m.tasks {
+		if t.ready && t.begun() {
+			if err := m.begin(); err != nil {
+				return err
+			}
+			if err := m.cfg.Tick(&Context{t, m, now}, now); err != nil {
+				return fmt.Errorf("tick of partition %d: %w", t.partition, err)
 			}
 		}
-		m.inTxn, m.produced, m.since = true, false, time.Now()
+	}
+	return nil
+}
+
+// begun says whether the task has ever processed a record.
+func (t *task) begun() bool {
+	for _, next := range t.next {
+		if next > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *member) process(t *task, r *kgo.Record) error {
+	if err := m.begin(); err != nil {
+		return err
 	}
 	fn := m.cfg.Process
 	if len(m.cfg.Regroup) > 0 {
@@ -266,15 +307,20 @@ func (m *member) process(t *task, r *kgo.Record) error {
 			fn = p
 		}
 	}
-	if err := fn(&Context{t, m, r}, r); err != nil {
+	if err := fn(&Context{t, m, r.Timestamp}, r); err != nil {
 		return fmt.Errorf("process %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
 	}
 	t.next[r.Topic] = r.Offset + 1
-	if m.dirty[r.Topic] == nil {
-		m.dirty[r.Topic] = map[int32]int64{}
-	}
-	m.dirty[r.Topic][r.Partition] = r.Offset + 1
+	m.move(r.Topic, r.Partition, r.Offset+1)
 	return nil
+}
+
+// move notes an input position to be saved with this transaction.
+func (m *member) move(topic string, partition int32, next int64) {
+	if m.dirty[topic] == nil {
+		m.dirty[topic] = map[int32]int64{}
+	}
+	m.dirty[topic][partition] = next
 }
 
 func (m *member) produce(r *kgo.Record) {
@@ -302,6 +348,19 @@ func (m *member) commit(ctx context.Context) error {
 			}
 		}
 	}
+	if m.produced && len(m.dirty) == 0 {
+		// Only ticks. Saving the unchanged position all the same is what makes
+		// Kafka refuse this if our partitions have gone to somebody else.
+		for p, t := range m.tasks {
+			if t.ready && t.begun() {
+				for topic, next := range t.next {
+					if next > 0 {
+						m.move(topic, p, next)
+					}
+				}
+			}
+		}
+	}
 	m.cfg.Hook("before-flush")
 	if err := m.cl.Flush(ctx); err != nil {
 		return fmt.Errorf("flush: %w", err)
@@ -313,8 +372,10 @@ func (m *member) commit(ctx context.Context) error {
 	// A transaction that wrote no records is not known to the client library,
 	// so then the position is saved on its own. Nothing else needs to match it.
 	txn := eos && m.produced
-	if err := m.g.commit(ctx, m.dirty, m.txnID, txn); err != nil {
-		return fmt.Errorf("save position: %w", err)
+	if len(m.dirty) > 0 {
+		if err := m.g.commit(ctx, m.dirty, m.txnID, txn); err != nil {
+			return fmt.Errorf("save position: %w", err)
+		}
 	}
 	m.cfg.Hook("after-position")
 	if eos {

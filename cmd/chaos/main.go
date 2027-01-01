@@ -42,7 +42,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup or global")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding or timers")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
@@ -149,6 +149,9 @@ func main() {
 	}()
 	for _, g := range groups {
 		err := g.catchUp(adm, want.last)
+		if *jobName == "timers" {
+			time.Sleep(15 * time.Second) // the last reminders, also if a worker dies now
+		}
 		g.stopAll()
 		log.Printf("%s: kill -9 %d, froze %d, clean stops %d, died inside a commit %d; caught up: %v",
 			g.app, g.kills, g.freezes, g.terms, g.selfCrashes.Load(), err == nil)
@@ -178,6 +181,12 @@ func checkJob(topic string, want *truth) bool {
 		return checkJoin(topic)
 	case "regroup":
 		return checkRegroup(topic)
+	case "sessions":
+		return checkSessions(topic)
+	case "sliding":
+		return checkSliding(topic)
+	case "timers":
+		return checkTimers(topic)
 	case "global":
 		return checkGlobal(topic)
 	case "table":

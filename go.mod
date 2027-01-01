@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/apache/datasketches-go v0.3.0
 	github.com/cockroachdb/pebble/v2 v2.1.7
+	github.com/tidwall/btree v1.8.2
 	github.com/twmb/franz-go v1.22.5
 	github.com/twmb/franz-go/pkg/kadm v1.20.1
 	github.com/twmb/franz-go/pkg/kmsg v1.15.3

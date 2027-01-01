@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	"github.com/stengali/gokstreams/cmd/internal/job"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -86,6 +87,8 @@ func compareAs(topic, what string, want map[string]string, name func(*kgo.Record
 		k := name(r)
 		got[k]++
 		switch w, ok := want[k]; {
+		case !ok && *jobName == "sliding" && strings.HasSuffix(topic, "-java"):
+			// a window that no record ends
 		case !ok:
 			unknown++
 		case got[k] > 1:

@@ -18,6 +18,8 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | State on local disk, larger than memory | Kafka Streams, Flink, Goka |
 | Runs inside a service or as a worker | Kafka Streams, Goka |
 | Fixed and overlapping windows, grace period, late records handed to you | Kafka Streams, Flink, Quix Streams |
+| Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
+| Timers, by record time or by the clock on the wall | Kafka Streams, Flink |
 | A window's final value exactly once | Kafka Streams (`suppress`), Flink |
 | Joins of two streams: inner, left, outer | Kafka Streams, Flink |
 | Join of a stream with a table: inner, left | Kafka Streams, Goka |
@@ -29,8 +31,6 @@ and an example. Nothing below that heading should be relied on. There are no dat
 
 | Feature | Seen in |
 | --- | --- |
-| Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
-| Timers: call me at this time, by record time or by the clock on the wall | Kafka Streams, Flink |
 | Read current state from outside, such as from an HTTP handler | Kafka Streams, Goka |
 | A test kit that runs without Kafka | Kafka Streams, Goka, Bytewax |
 | Metrics and tracing | Kafka Streams, Flink, Goka |

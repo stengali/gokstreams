@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"github.com/tidwall/btree"
 	"slices"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -18,10 +19,10 @@ type store struct {
 	d      *disk
 	prefix string // of all its keys on disk
 
-	pending map[string][]byte   // plain values changed since the last commit, nil if deleted
-	objects map[string]*object  // objects in use, and some kept to save loading them again
-	changed map[string]struct{} // objects changed since the last commit
-	cached  int                 // bytes of the objects held, roughly
+	pending btree.Map[string, []byte] // plain values changed since the last commit, nil if deleted
+	objects map[string]*object        // objects in use, and some kept to save loading them again
+	changed map[string]struct{}       // objects changed since the last commit
+	cached  int                       // bytes of the objects held, roughly
 
 	written []*kgo.Record // sent to the changelog, not on disk yet
 	index   any           // what windows derive from the state, built on first use
@@ -43,11 +44,11 @@ const (
 
 func newStore(d *disk, name string) *store {
 	return &store{d: d, prefix: string(append([]byte{byte(len(name))}, name...)),
-		pending: map[string][]byte{}, objects: map[string]*object{}, changed: map[string]struct{}{}}
+		objects: map[string]*object{}, changed: map[string]struct{}{}}
 }
 
 func (s *store) get(key []byte) []byte {
-	if v, ok := s.pending[string(key)]; ok {
+	if v, ok := s.pending.Get(string(key)); ok {
 		return v
 	}
 	return s.d.get(s.prefix + string(plainKey) + string(key))
@@ -56,20 +57,11 @@ func (s *store) get(key []byte) []byte {
 // scan calls fn for the plain values with from <= key < to, in order, as they
 // are when it is called.
 func (s *store) scan(from, to []byte, fn func(k, v []byte) error) error {
-	var changed []string
-	for k := range s.pending {
-		if k >= string(from) && k < string(to) {
-			changed = append(changed, k)
-		}
-	}
-	slices.Sort(changed)
-	values := make([][]byte, len(changed))
-	for i, k := range changed {
-		values[i] = s.pending[k]
-	}
+	changed := s.pending.Copy().Iter() // a copy costs nothing until fn changes something
+	more := changed.Seek(string(from))
 	next := func() error { // the first of the changed ones
-		k, v := changed[0], values[0]
-		changed, values = changed[1:], values[1:]
+		k, v := changed.Key(), changed.Value()
+		more = changed.Next()
 		if v == nil {
 			return nil
 		}
@@ -78,17 +70,17 @@ func (s *store) scan(from, to []byte, fn func(k, v []byte) error) error {
 	p := s.prefix + string(plainKey)
 	err := s.d.scan(p+string(from), p+string(to), func(k, v []byte) error {
 		k = k[len(p):]
-		for len(changed) > 0 && changed[0] < string(k) {
+		for more && changed.Key() < string(k) {
 			if err := next(); err != nil {
 				return err
 			}
 		}
-		if len(changed) > 0 && changed[0] == string(k) {
+		if more && changed.Key() == string(k) {
 			return next()
 		}
 		return fn(bytes.Clone(k), bytes.Clone(v))
 	})
-	for err == nil && len(changed) > 0 {
+	for err == nil && more && changed.Key() < string(to) {
 		err = next()
 	}
 	return err
@@ -248,9 +240,10 @@ func (s *store) save(topic string, partition int32, size int, produce func(*kgo.
 		s.written = append(s.written, r)
 		produce(r)
 	}
-	for k, v := range s.pending {
+	s.pending.Scan(func(k string, v []byte) bool {
 		send(&kgo.Record{Topic: topic, Partition: partition, Key: []byte(k), Value: v})
-	}
+		return true
+	})
 	for k := range s.changed {
 		o := s.objects[k]
 		var now []byte
@@ -297,7 +290,7 @@ func (s *store) committed(topic topicID, limit int) error {
 		}
 	}
 	s.written = nil
-	clear(s.pending)
+	s.pending.Clear()
 	for k := range s.changed {
 		if s.objects[k].live == nil {
 			s.release(k)

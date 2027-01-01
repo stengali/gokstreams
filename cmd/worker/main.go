@@ -59,7 +59,7 @@ func main() {
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
-	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup or global")
+	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding or timers")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
@@ -89,9 +89,17 @@ func main() {
 	}
 	var regrouped map[string]gokstreams.Processor
 	var global []string
+	var tick func(*gokstreams.Context, time.Time) error
 	switch *job {
 	case "regroup":
 		process, regrouped = regroup(*out)
+	case "sessions":
+		process, stores = sessions(*out), []string{"windows"}
+	case "sliding":
+		process, stores = sliding(*out), []string{"windows"}
+	case "timers":
+		process, tick = timers(*out)
+		stores = []string{"quiet", "wall"}
 	case "global":
 		global = []string{*in + "-table"}
 		process, stores = lookUp(global[0], *out), nil
@@ -122,7 +130,7 @@ func main() {
 		// replacement for a killed worker inherits.
 		StateDir: os.Getenv("STATE_DIR"),
 		Brokers:  strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
-		Process: process, Regroup: regrouped, Global: global,
+		Process: process, Regroup: regrouped, Global: global, Tick: tick, TickEvery: 200 * time.Millisecond,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {
 				log.Printf("CRASH %s", p)
