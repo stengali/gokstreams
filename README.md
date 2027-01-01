@@ -22,6 +22,56 @@ state, and emit results. The library looks after the rest:
 ([examples/inside-service](examples/inside-service)). The processing code is the
 same in both.
 
+## How it works
+
+```mermaid
+flowchart LR
+    In[(Input topic)] --> You[Your function]
+    You <--> State[State in memory]
+    subgraph T["One transaction: all or nothing"]
+        Out[(Results)]
+        Log[(Copy of the state)]
+        Pos[(How far we have read)]
+    end
+    You --> Out
+    State --> Log
+    You --> Pos
+```
+
+What happens when a worker dies in the middle:
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A
+    participant K as Kafka
+    participant B as Worker B
+    A->>K: results, state and position up to record 100, commit
+    A->>K: results for 101 to 120, no commit yet
+    Note over A: dies
+    K->>K: cancels the unfinished transaction
+    K->>B: partition is yours now
+    B->>K: reads back the state as of record 100
+    B->>K: processes 101 onwards, each counted once
+```
+
+The same code, in two places:
+
+```mermaid
+flowchart TB
+    subgraph S["Inside your service"]
+        direction LR
+        H[HTTP handlers] --- R1[gokstreams.Run]
+    end
+    subgraph W["As separate workers"]
+        direction LR
+        W1[Worker 1] ~~~ W2[Worker 2] ~~~ W3[Worker 3]
+    end
+    K[(Kafka shares out the partitions)] --> R1
+    K --> W1
+    K --> W2
+    K --> W3
+```
+
 ## Sketches: small, approximate answers
 
 The [sketch](sketch) package answers questions that would otherwise need every
