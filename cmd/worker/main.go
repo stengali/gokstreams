@@ -62,6 +62,7 @@ func main() {
 	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers, patterns, async, expiring, tables, foreign or letters")
 	listen := flag.String("listen", "", "answer questions about totals on this host:port")
 	takeOver := flag.String("take-over", "", "app to take the state from")
+	wait := flag.Duration("wait", 0, "how long an input without records holds up the others")
 	standbys := flag.Int("standbys", 0, "how many warm copies of each partition")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
@@ -141,7 +142,7 @@ func main() {
 	}
 	app := gokstreams.New(gokstreams.Config{
 		Endpoint: *listen,
-		Standbys: *standbys,
+		Standbys: *standbys, WaitForInputs: *wait,
 		TakeOver: *takeOver,
 		Logf:     log.Printf,
 		Workers:  *members,

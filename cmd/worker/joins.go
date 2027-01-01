@@ -15,6 +15,10 @@ func joinStreams(left, right, out string, outer bool) gokstreams.Processor {
 		Join: func(c *gokstreams.Context, l, r *kgo.Record) error {
 			c.Emit(out, fmt.Appendf(nil, "%d|%d|%d", l.Partition, l.Offset, r.Offset), fmt.Appendf(nil, "%s,%s", l.Value, r.Value))
 			return nil
+		},
+		Late: func(c *gokstreams.Context, r *kgo.Record) error { // does not happen in the short tests
+			c.Emit(out, fmt.Appendf(nil, "late|%s|%d|%d", r.Topic, r.Partition, r.Offset), r.Key)
+			return nil
 		}}
 	if outer {
 		j.Unmatched = func(c *gokstreams.Context, r *kgo.Record) error {

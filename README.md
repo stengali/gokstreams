@@ -386,7 +386,7 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   keys.
 - A global table is held in memory and read from the start each time.
 - Not tested with state of many gigabytes, for days, or with brokers on separate
-  machines.
+  machines. The means to do that are ready: [cmd/soak](cmd/soak).
 
 Apache Kafka is a trademark of the Apache Software Foundation. This project is
 not affiliated with it.
