@@ -8,13 +8,24 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// joinStreams reports each pair by the offsets of its two records.
-func joinStreams(left, right, out string) gokstreams.Processor {
+// joinStreams reports each pair by the offsets of its two records, and
+// with outer also each record without a partner.
+func joinStreams(left, right, out string, outer bool) gokstreams.Processor {
 	j := &gokstreams.JoinStreams{Left: left, Right: right, Store: "waiting", Within: job.JoinWithin, Grace: job.JoinGrace,
 		Join: func(c *gokstreams.Context, l, r *kgo.Record) error {
 			c.Emit(out, fmt.Appendf(nil, "%d|%d|%d", l.Partition, l.Offset, r.Offset), fmt.Appendf(nil, "%s,%s", l.Value, r.Value))
 			return nil
 		}}
+	if outer {
+		j.Unmatched = func(c *gokstreams.Context, r *kgo.Record) error {
+			name := fmt.Appendf(nil, "%d|%d|-", r.Partition, r.Offset)
+			if r.Topic == right {
+				name = fmt.Appendf(nil, "%d|-|%d", r.Partition, r.Offset)
+			}
+			c.Emit(out, name, r.Value)
+			return nil
+		}
+	}
 	return j.Process
 }
 

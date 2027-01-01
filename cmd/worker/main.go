@@ -59,7 +59,7 @@ func main() {
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
-	job := flag.String("job", "totals", "totals, sketches, windows, join or table")
+	job := flag.String("job", "totals", "totals, sketches, windows, join, outer or table")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
@@ -80,9 +80,9 @@ func main() {
 	}
 	inputs := []string{*in}
 	switch *job {
-	case "join":
+	case "join", "outer":
 		inputs = append(inputs, *in+"-right")
-		process, stores = joinStreams(*in, inputs[1], *out), []string{"waiting"}
+		process, stores = joinStreams(*in, inputs[1], *out, *job == "outer"), []string{"waiting"}
 	case "table":
 		inputs = append(inputs, *in+"-right")
 		process, stores = joinTable(*in, inputs[1], *out), []string{"table"}

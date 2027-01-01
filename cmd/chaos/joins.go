@@ -18,24 +18,39 @@ func byPartition(topic string) map[int32][]*kgo.Record {
 	return out
 }
 
-// checkJoin finds every pair by comparing all records of a key with each other.
+// checkJoin finds every pair by comparing all records of a key with each
+// other, and for the outer join every record that is in no pair.
 func checkJoin(topic string) bool {
 	left, right := byPartition(*in), byPartition(*in+"-right")
 	want := map[string]string{}
+	alone := 0
 	for p, ls := range left {
+		paired := map[int64]bool{} // of the right
 		byKey := map[string][]*kgo.Record{}
 		for _, r := range right[p] {
 			byKey[string(r.Key)] = append(byKey[string(r.Key)], r)
 		}
 		for _, l := range ls {
+			found := false
 			for _, r := range byKey[string(l.Key)] {
 				if d := l.Timestamp.Sub(r.Timestamp); d <= job.JoinWithin && -d <= job.JoinWithin {
 					want[fmt.Sprintf("%d|%d|%d", p, l.Offset, r.Offset)] = fmt.Sprintf("%s,%s", l.Value, r.Value)
+					found, paired[r.Offset] = true, true
 				}
+			}
+			if *jobName == "outer" && !found && string(l.Key) != lastKey {
+				want[fmt.Sprintf("%d|%d|-", p, l.Offset)] = string(l.Value)
+				alone++
+			}
+		}
+		for _, r := range right[p] {
+			if *jobName == "outer" && !paired[r.Offset] && string(r.Key) != lastKey {
+				want[fmt.Sprintf("%d|-|%d", p, r.Offset)] = string(r.Value)
+				alone++
 			}
 		}
 	}
-	return compare(topic, "pairs", want)
+	return compare(topic, fmt.Sprintf("results (%d without a partner)", alone), want)
 }
 
 // checkTable replays both topics in time order. That order is only certain when

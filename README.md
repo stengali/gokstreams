@@ -126,7 +126,9 @@ perMinute := &gokstreams.Windowed[*sketch.Distinct]{
 }
 ```
 
-`JoinStreams` pairs records of two topics that happened close together.
+`JoinStreams` pairs records of two topics that happened close together. With
+`Unmatched` set it also reports each record that found no partner, once none can
+come any more: left and outer joins.
 `JoinTable` looks each record up in a table kept by another topic. Inputs are
 read in order of record time as far as they are already written.
 
@@ -160,7 +162,13 @@ Smaller runs, all with every total right:
   | --- | --- | --- | --- |
   | Overlapping windows | 7,437 windows, 2,356 late arrivals | 25 | yes, on all windows |
   | Join of two streams | 241,777 pairs | 22 | yes, on all pairs |
+  | Outer join of two streams | 4,883 pairs, 17,463 without a partner | 27 | on the pairs; see below |
   | Join with a table | 15,228 records | 16 | not run |
+
+  In the outer join, Java reported 872 records both in a pair and as having no
+  partner. All 872 arrived more than the join's time span behind the newest
+  record, and their partner came later still. Java gives up on such a record at
+  once; this library waits for the grace period first.
 
 - **One broker, killed mid-run:** see the first known problem below.
 
@@ -181,8 +189,7 @@ To see workers declared dead within seconds, set
   names the blocked partition and the admin command that frees it. In testing,
   all totals were right after running those commands. It did not happen in the
   three-broker run.
-- Joins report matches only: no "left" or "outer" joins yet. There are no session
-  windows.
+- There are no session windows.
 - Windows close when newer records arrive. In a partition that goes quiet, the
   last windows stay open.
 - A worker that takes over a partition it has no local copy of reads all of its

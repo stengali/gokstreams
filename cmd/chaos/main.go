@@ -41,7 +41,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join or table")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer or table")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
@@ -122,6 +122,17 @@ func main() {
 	wg.Wait()
 	log.Printf("input done, violence over; waiting for the groups to catch up")
 
+	if *jobName == "outer" {
+		// Only now: a record an hour ahead on one topic makes what is still to
+		// be read from the other topic too late.
+		ends := recount().last
+		for _, g := range groups {
+			if err := g.catchUp(adm, ends); err != nil {
+				log.Printf("%s: %v", g.app, err)
+			}
+		}
+		must(closeAll())
+	}
 	want := recount()
 	ok := true
 	defer func() {
@@ -150,13 +161,13 @@ func main() {
 	}
 }
 
-func twoInputs() bool { return *jobName == "join" || *jobName == "table" }
+func twoInputs() bool { return *jobName == "join" || *jobName == "outer" || *jobName == "table" }
 
 func checkJob(topic string, want *truth) bool {
 	switch *jobName {
 	case "sketches":
 		return checkSketches(topic)
-	case "join":
+	case "join", "outer":
 		return checkJoin(topic)
 	case "table":
 		return checkTable(topic)
@@ -197,6 +208,23 @@ func feed(d time.Duration) {
 		}
 	}
 }
+
+// closeAll moves the clock of every partition an hour ahead, so that no record
+// is left waiting for a partner when the results are checked.
+func closeAll() error {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	must(err)
+	defer cl.Close()
+	var rs []*kgo.Record
+	for p := range int32(*parts) {
+		for _, topic := range []string{*in, *in + "-right"} {
+			rs = append(rs, &kgo.Record{Topic: topic, Partition: p, Timestamp: time.Now().Add(time.Hour), Key: []byte(lastKey), Value: []byte("0")})
+		}
+	}
+	return cl.ProduceSync(context.Background(), rs...).FirstErr()
+}
+
+const lastKey = "the-end"
 
 func feedUntil(end time.Time, tick <-chan time.Time) error {
 	var hasher kgo.PartitionerHasher // nil is Java's
