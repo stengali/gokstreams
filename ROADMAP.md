@@ -28,17 +28,12 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
 | Timers, by record time or by the clock on the wall | Kafka Streams, Flink |
 | A window's final value exactly once | Kafka Streams (`suppress`), Flink |
+| Patterns of events: this, then that, within five minutes (package `pattern`) | Flink CEP, Varpulis |
 | Joins of two streams: inner, left, outer | Kafka Streams, Flink |
 | Join of a stream with a table: inner, left | Kafka Streams, Goka |
 | Regroup by another key within one program | Kafka Streams, Goka, Quix Streams |
 | Global tables: a small table, whole on every worker | Kafka Streams |
 | Distinct counts, frequent items, quantiles as saved sketches | Flink and Kafka Streams through add-ons |
-
-## Next, in this order
-
-| Feature | Seen in |
-| --- | --- |
-| Patterns of events: this, then that, within five minutes (separate package) | Flink CEP, Varpulis |
 
 ## Later
 

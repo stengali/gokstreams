@@ -43,7 +43,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers or letters")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding, timers, patterns or letters")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	asking   = flag.Bool("ask", false, "ask the workers for totals over HTTP all the time (only for totals)")
 	standbys = flag.Int("standbys", 0, "warm copies of each partition")
@@ -206,6 +206,8 @@ func checkJob(topic string, want *truth) bool {
 		return checkSliding(topic)
 	case "timers":
 		return checkTimers(topic)
+	case "patterns":
+		return checkPatterns(topic)
 	case "global":
 		return checkGlobal(topic)
 	case "table":

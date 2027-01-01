@@ -190,6 +190,25 @@ orders := gokstreams.JSON[Order]()
 Process: gokstreams.Typed(orders, func(c *gokstreams.Context, r *kgo.Record, o Order) error {
 ```
 
+## Patterns of events
+
+The package [pattern](pattern) finds sequences per key: three failed logins and then a
+transfer within five minutes, or an order with no payment within an hour. Steps can
+repeat, be optional, or forbid an event in between, and records may arrive out of
+order.
+
+```go
+Steps: []pattern.Step[event]{
+	{Name: "failed", Where: is("failed"), Min: 3},
+	{Name: "transfer", Where: is("transfer"), Without: is("login")},
+},
+Within: 5 * time.Minute,
+```
+
+On 372 random patterns it was compared with Flink CEP: 322 give the same matches, and
+[the differences](compare/flink/README.md) in the other 50 are explained. It passes
+the crash test with these two examples.
+
 ## Results in Apache Iceberg
 
 The module [iceberg](iceberg) copies a topic into an Iceberg table with the
