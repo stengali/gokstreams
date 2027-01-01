@@ -1,10 +1,108 @@
 # gokstreams
 
+[![Tests](https://github.com/stengali/gokstreams/actions/workflows/test.yml/badge.svg)](https://github.com/stengali/gokstreams/actions/workflows/test.yml)
+
 Stateful processing of Apache Kafka topics in pure Go: running totals that
 survive crashes, without a C library and without Java. Everything builds and is
 tested with `CGO_ENABLED=0`. With cgo on, Pebble uses a little C of its own.
 
 **Status: early, unfinished work. Do not use it for anything that matters.**
+
+## Try it in five minutes
+
+You need Docker and Go 1.26 or newer. Kafka is a place where programs leave
+messages for each other, in named lists called topics. This program counts the
+orders per item and keeps counting right when it is stopped or killed.
+
+**1. Start a Kafka and make two topics,** one for the orders and one for the counts:
+
+```sh
+docker run -d --name try-kafka -p 9092:9092 apache/kafka:4.4.0
+sleep 10
+docker exec try-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders
+docker exec try-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic order-counts
+```
+
+**2. Make the program.** In an empty directory, save this as `main.go`:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+
+	"github.com/stengali/gokstreams"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// count is called for each order. Its key is the item, such as "coffee".
+func count(c *gokstreams.Context, order *kgo.Record) error {
+	n, _ := strconv.Atoi(string(c.Get("counts", order.Key)))
+	total := strconv.Itoa(n + 1)
+	c.Put("counts", order.Key, []byte(total))
+	c.Emit("order-counts", order.Key, []byte(total))
+	log.Printf("%s: %s", order.Key, total)
+	return nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	err := gokstreams.Run(ctx, gokstreams.Config{
+		Brokers:  []string{"localhost:9092"},
+		App:      "order-counter",
+		Inputs:   []string{"orders"},
+		Stores:   []string{"counts"}, // what it remembers, copied to Kafka
+		StateDir: "state",            // and kept on this disk
+		Process:  count,
+		Logf:     log.Printf,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Then get the library and run it:
+
+```sh
+go mod init try
+go get github.com/stengali/gokstreams@main
+go mod tidy
+go build -o counter . && ./counter
+```
+
+**3. Send some orders,** from a second terminal:
+
+```sh
+send() { printf '%s:1\n' "$@" | docker exec -i try-kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders --reader-property parse.key=true --reader-property key.separator=:; }
+send coffee tea coffee
+```
+
+The program prints `coffee: 1`, `tea: 1` and `coffee: 2`.
+
+**4. Stop it** with Ctrl+C, run `send coffee` while it is down, and start it again
+with `./counter`. It prints `coffee: 3`: it remembers the two from before, and has
+not missed the one in between.
+
+You can also kill it with `pkill -9 counter`. The count is still right, but Kafka
+waits 45 seconds before it believes that a program is dead, so the next start
+takes that long to go on. That time is a setting of Kafka, see
+[How it is tested](#how-it-is-tested).
+
+To clean up: `docker rm -f try-kafka`.
+
+Two add-ons are modules of their own, so that their many dependencies stay out of
+programs that do not use them:
+
+```sh
+go get github.com/stengali/gokstreams/registry@main # Avro, Protobuf and JSON with a schema registry
+go get github.com/stengali/gokstreams/iceberg@main  # results into Apache Iceberg tables
+```
 
 ## What it does today
 

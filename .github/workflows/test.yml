@@ -1,0 +1,51 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  library:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Start Kafka
+        run: .github/kafka.sh
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - name: Tests
+        run: go test ./...
+        env:
+          CGO_ENABLED: "0"
+          GOKSTREAMS_TEST_BROKERS: localhost:9092
+      - name: Kill workers for half a minute and recount
+        run: |
+          go build -o bin/ ./cmd/chaos ./cmd/worker
+          ./bin/chaos -seconds 30 -rate 1000 run
+        env:
+          CGO_ENABLED: "0"
+
+  addons:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [registry, iceberg, examples/tracing]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - run: .github/kafka.sh
+      - run: go vet ./... && go test ./...
+        working-directory: ${{ matrix.module }}
+        env:
+          GOKSTREAMS_TEST_BROKERS: localhost:9092
