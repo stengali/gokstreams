@@ -1,4 +1,4 @@
-module example.com/unnamed
+module github.com/stengali/gokstreams
 
 go 1.27.5
 

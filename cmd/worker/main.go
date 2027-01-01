@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	streams "example.com/unnamed"
+	"github.com/stengali/gokstreams"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -43,13 +43,14 @@ func main() {
 	log.SetFlags(log.Lmicroseconds)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	g := streams.ExactlyOnce
+	g := gokstreams.ExactlyOnce
 	if *unsafe {
-		g = streams.AtLeastOnce
+		g = gokstreams.AtLeastOnce
 	}
-	streams.Run(ctx, streams.Config{
+	err := gokstreams.Run(ctx, gokstreams.Config{
+		Logf:    log.Printf,
 		Brokers: []string{*broker}, App: *app, Inputs: []string{*in}, Stores: []string{"totals"}, TxnTimeout: *txn, Guarantee: g,
-		Process: func(c *streams.Context, r *kgo.Record) error {
+		Process: func(c *gokstreams.Context, r *kgo.Record) error {
 			v, err := strconv.ParseInt(string(r.Value), 10, 64)
 			if err != nil {
 				return err
@@ -67,4 +68,7 @@ func main() {
 			}
 		},
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 }

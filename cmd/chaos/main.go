@@ -26,18 +26,20 @@ import (
 )
 
 var (
-	broker  = flag.String("broker", "localhost:9092", "")
-	in      = flag.String("in", "orders", "input topic")
-	seconds = flag.Int("seconds", 45, "how long to write input and hurt workers")
-	rate    = flag.Int("rate", 4000, "records per second")
-	keys    = flag.Int("keys", 3000, "")
-	parts   = flag.Int("partitions", 6, "")
-	eos     = flag.Int("eos", 2, "exactly-once groups")
-	unsafe  = flag.Int("unsafe", 1, "at-least-once groups, as a control: these should fail")
-	workers = flag.Int("workers", 3, "workers per group")
-	crash   = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
-	bin     = flag.String("worker", "./bin/worker", "")
-	logs    = flag.String("logs", "/tmp/chaos-logs", "")
+	broker   = flag.String("broker", "localhost:9092", "")
+	in       = flag.String("in", "orders", "input topic")
+	seconds  = flag.Int("seconds", 45, "how long to write input and hurt workers")
+	rate     = flag.Int("rate", 4000, "records per second")
+	keys     = flag.Int("keys", 3000, "")
+	parts    = flag.Int("partitions", 6, "")
+	eos      = flag.Int("eos", 2, "exactly-once groups")
+	unsafe   = flag.Int("unsafe", 1, "at-least-once groups, as a control: these should fail")
+	workers  = flag.Int("workers", 3, "workers per group")
+	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
+	bin      = flag.String("worker", "./bin/worker", "")
+	calm     = flag.Bool("calm", false, "no violence")
+	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
+	logs     = flag.String("logs", "/tmp/chaos-logs", "")
 )
 
 func must(err error) {
@@ -84,7 +86,9 @@ func main() {
 	var wg sync.WaitGroup
 	for _, g := range groups {
 		g.start()
-		wg.Go(func() { g.hurt(stop) })
+		if !*calm {
+			wg.Go(func() { g.hurt(stop) })
+		}
 	}
 	feed(time.Duration(*seconds) * time.Second)
 	close(stop)
@@ -224,7 +228,7 @@ func (g *crew) hurt(stop chan struct{}) {
 
 func (g *crew) catchUp(adm *kadm.Client, last map[int32]int64) error {
 	var behind int64
-	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(time.Second) {
+	for end := time.Now().Add(*patience); time.Now().Before(end); time.Sleep(time.Second) {
 		os, err := adm.FetchOffsets(context.Background(), g.app)
 		if err != nil {
 			continue
@@ -238,7 +242,7 @@ func (g *crew) catchUp(adm *kadm.Client, last map[int32]int64) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("still %d records behind after 60s", behind)
+	return fmt.Errorf("still %d records behind after %v", behind, *patience)
 }
 
 func (g *crew) stopAll() {

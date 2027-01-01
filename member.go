@@ -1,9 +1,8 @@
-package streams
+package gokstreams
 
 import (
 	"context"
 	"fmt"
-	"log"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -226,7 +225,7 @@ func (m *member) reassign(ctx context.Context, target []int32) error {
 			add[topic] = map[int32]kgo.Offset{t.partition: o}
 		}
 		m.cl.AddConsumePartitions(add)
-		log.Printf("took partition %d: read back %d changes in %v, continuing at %v", t.partition, n, time.Since(start).Round(time.Millisecond), t.next)
+		m.cfg.Logf("took partition %d: read back %d changes in %v, continuing at %v", t.partition, n, time.Since(start).Round(time.Millisecond), t.next)
 	}
 	return nil
 }

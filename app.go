@@ -1,5 +1,5 @@
-// Package streams is a proof of concept: stateful, exactly-once processing of
-// Kafka topics in pure Go. It has no name yet.
+// Package gokstreams is a proof of concept: stateful, exactly-once processing of
+// Kafka topics in pure Go.
 //
 // The shape of it:
 //
@@ -11,14 +11,14 @@
 //     Kafka transaction: all of them happen, or none of them do.
 //   - On any error a member throws everything away and rejoins as a new member.
 //     There is no attempt to patch up half-known state.
-package streams
+package gokstreams
 
 import (
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"log"
+	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -51,6 +51,14 @@ type Config struct {
 	CommitEvery time.Duration // default 100ms
 	TxnTimeout  time.Duration // default 10s; the longest a dead member can block its successor
 
+	// Workers is how many members run side by side in this process, default 1.
+	// Each one processes records on a single goroutine, so inside a busy
+	// service this bounds how many CPU cores the processing itself can use.
+	// Fetching and sending happen on the Kafka client's own goroutines.
+	Workers int
+	// Logf receives progress and failures. Default: nothing is logged.
+	Logf func(format string, args ...any)
+
 	// Hook, if set, is called at named points of the commit. Tests use it to
 	// crash the process there.
 	Hook func(point string)
@@ -69,7 +77,7 @@ func (c *Context) Get(store string, key []byte) []byte { return c.t.stores[store
 func (c *Context) Put(store string, key, value []byte) {
 	s, ok := c.t.stores[store]
 	if !ok {
-		panic("streams: undeclared store " + store)
+		panic("gokstreams: undeclared store " + store)
 	}
 	if value == nil {
 		delete(s, string(key))
@@ -86,8 +94,17 @@ func (c *Context) Emit(topic string, key, value []byte) {
 
 func (c *Config) changelog(store string) string { return c.App + "-" + store + "-changelog" }
 
-// Run processes until ctx ends. Every failure leads to a fresh member.
+// Run processes until ctx ends, then finishes the current transaction, leaves
+// the group and returns. It keeps no global state, installs no signal handlers
+// and never exits the process, so it can be the whole of a worker program or
+// one goroutine inside a larger service.
+//
+// Process may be called from several goroutines at once when Workers > 1, but
+// never for the same partition.
 func Run(ctx context.Context, cfg Config) error {
+	if len(cfg.Brokers) == 0 || cfg.App == "" || len(cfg.Inputs) == 0 || cfg.Process == nil {
+		return errors.New("gokstreams: Brokers, App, Inputs and Process are required")
+	}
 	if cfg.CommitEvery == 0 {
 		cfg.CommitEvery = 100 * time.Millisecond
 	}
@@ -97,15 +114,28 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Hook == nil {
 		cfg.Hook = func(string) {}
 	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	var wg sync.WaitGroup
+	for range max(1, cfg.Workers) {
+		wg.Go(func() { runWorker(ctx, &cfg) })
+	}
+	wg.Wait()
+	return nil
+}
+
+// runWorker replaces its member with a fresh one after every failure.
+func runWorker(ctx context.Context, cfg *Config) {
 	for {
-		err := runMember(ctx, &cfg)
+		err := runMember(ctx, cfg)
 		if ctx.Err() != nil {
-			return nil
+			return
 		}
-		log.Printf("member failed, starting over as a new one: %v", err)
+		cfg.Logf("member failed, starting over as a new one: %v", err)
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-time.After(500 * time.Millisecond):
 		}
 	}

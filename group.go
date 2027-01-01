@@ -1,4 +1,4 @@
-package streams
+package gokstreams
 
 import (
 	"context"
