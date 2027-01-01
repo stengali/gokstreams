@@ -70,21 +70,34 @@ type Context struct {
 	m *member
 }
 
-// Get returns the value of key in the named store, or nil.
-func (c *Context) Get(store string, key []byte) []byte { return c.t.stores[store][string(key)] }
-
-// Put sets key in the named store; a nil value deletes it.
-func (c *Context) Put(store string, key, value []byte) {
-	s, ok := c.t.stores[store]
+func (c *Context) store(name string) *store {
+	s, ok := c.t.stores[name]
 	if !ok {
-		panic("gokstreams: undeclared store " + store)
+		panic("gokstreams: store " + name + " is not listed in Config.Stores")
 	}
+	return s
+}
+
+// Get returns the value of key in the named store, or nil.
+func (c *Context) Get(store string, key []byte) []byte { return c.store(store).kv[string(key)] }
+
+// Put sets key in the named store; a nil value deletes it. The value must not be
+// changed afterwards.
+func (c *Context) Put(store string, key, value []byte) {
+	s := c.store(store)
 	if value == nil {
-		delete(s, string(key))
+		delete(s.kv, string(key))
 	} else {
-		s[string(key)] = value
+		s.kv[string(key)] = value
 	}
-	c.m.produce(&kgo.Record{Topic: c.m.cfg.changelog(store), Partition: c.t.partition, Key: key, Value: value})
+	s.changed[string(key)] = struct{}{}
+}
+
+// EmitAtCommit sends one result for key when the current transaction commits,
+// however many records asked for it until then. value is called at that point,
+// so it sees the latest state. Use it where only the newest result matters.
+func (c *Context) EmitAtCommit(topic string, key []byte, value func() ([]byte, error)) {
+	c.t.late[lateKey{topic, string(key)}] = value
 }
 
 // Emit sends a result to an output topic, partitioned by key as Java does.

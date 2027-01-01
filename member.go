@@ -3,6 +3,7 @@ package gokstreams
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -14,12 +15,15 @@ import (
 // task is the work and the memory for one partition number.
 type task struct {
 	partition int32
-	stores    map[string]map[string][]byte
-	next      map[string]int64 // next input offset to process, per topic
+	stores    map[string]*store
+	late      map[lateKey]func() ([]byte, error) // results to send at commit
+	next      map[string]int64                   // next input offset to process, per topic
 
 	ready  bool // state is rebuilt, records may be processed
 	cancel context.CancelFunc
 }
+
+type lateKey struct{ topic, key string }
 
 // member is one life of one worker. It is never reused after an error.
 type member struct {
@@ -168,6 +172,13 @@ func (m *member) commit(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout)
 	defer cancel()
 	eos := m.cfg.Guarantee == ExactlyOnce
+	for _, t := range m.tasks {
+		if t.ready {
+			if err := m.saveState(t); err != nil {
+				return err
+			}
+		}
+	}
 	m.cfg.Hook("before-flush")
 	if err := m.cl.Flush(ctx); err != nil {
 		return fmt.Errorf("flush: %w", err)
@@ -194,6 +205,28 @@ func (m *member) commit(ctx context.Context) error {
 	return nil
 }
 
+func (m *member) saveState(t *task) error {
+	for k, value := range t.late {
+		v, err := value()
+		if err != nil {
+			return fmt.Errorf("result for %s: %w", k.topic, err)
+		}
+		m.produce(&kgo.Record{Topic: k.topic, Partition: byKey, Key: []byte(k.key), Value: v})
+	}
+	clear(t.late)
+	size := pageSize
+	if m.cfg.Guarantee != ExactlyOnce {
+		// Without a transaction a crash could save half of the pages.
+		size = math.MaxInt
+	}
+	for name, s := range t.stores {
+		if err := s.save(m.cfg.changelog(name), t.partition, size, m.produce); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // reassign runs between transactions, so dropping a task loses nothing.
 func (m *member) reassign(ctx context.Context, target []int32) {
 	drop := map[string][]int32{}
@@ -209,7 +242,7 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 	m.cl.RemoveConsumePartitions(drop)
 	for _, p := range target {
 		if m.tasks[p] == nil {
-			t := &task{partition: p}
+			t := &task{partition: p, late: map[lateKey]func() ([]byte, error){}}
 			var tctx context.Context
 			tctx, t.cancel = context.WithCancel(ctx)
 			m.tasks[p] = t
@@ -288,10 +321,10 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 		return 0, err
 	}
 	t.next = next
-	t.stores = map[string]map[string][]byte{}
+	t.stores = map[string]*store{}
 	for _, s := range m.cfg.Stores {
-		kv := map[string][]byte{}
-		t.stores[s] = kv
+		load := &loader{newStore(), map[string]map[uint32][]byte{}}
+		t.stores[s] = load.s
 		topic := m.cfg.changelog(s)
 		ends, err := kadm.NewClient(m.cl).ListEndOffsets(ctx, topic)
 		if err != nil {
@@ -336,14 +369,13 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 					return
 				}
 				n++
-				if r.Value == nil {
-					delete(kv, string(r.Key))
-				} else {
-					kv[string(r.Key)] = r.Value
-				}
+				load.add(r)
 			})
 		}
 		rc.Close()
+		if err := load.finish(); err != nil {
+			return n, fmt.Errorf("%s: %w", topic, err)
+		}
 	}
 	return n, nil
 }

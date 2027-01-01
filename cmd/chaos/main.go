@@ -40,6 +40,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
+	jobName  = flag.String("job", "totals", "totals or sketches")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
 	logs     = flag.String("logs", "/tmp/chaos-logs", "")
@@ -114,7 +115,12 @@ func main() {
 			log.Printf("  %v", err)
 			ok = false
 		}
-		good := check(g.out(), want)
+		good := false
+		if *jobName == "sketches" {
+			good = checkSketches(g.out())
+		} else {
+			good = check(g.out(), want)
+		}
 		if len(g.args) == 0 {
 			ok = ok && good
 		} else if good {
@@ -202,7 +208,7 @@ func (g *crew) spawn(i int) {
 	f, err := os.Create(filepath.Join(*logs, fmt.Sprintf("%s-%d.log", g.app, g.n)))
 	must(err)
 	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
-		"-crash", fmt.Sprint(*crash)}, g.args...)...)
+		"-crash", fmt.Sprint(*crash), "-job", *jobName}, g.args...)...)
 	if *service {
 		c.Args = append(c.Args, "-service", "-members", "2")
 	}

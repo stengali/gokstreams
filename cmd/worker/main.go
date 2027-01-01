@@ -35,6 +35,19 @@ func Add(old []byte, v int64) []byte {
 	return fmt.Appendf(nil, "%d,%d,%d", n+1, sum+v, h*31+v)
 }
 
+func totals(out string) gokstreams.Processor {
+	return func(c *gokstreams.Context, r *kgo.Record) error {
+		v, err := strconv.ParseInt(string(r.Value), 10, 64)
+		if err != nil {
+			return err
+		}
+		total := Add(c.Get("totals", r.Key), v)
+		c.Put("totals", r.Key, total)
+		c.Emit(out, r.Key, total)
+		return nil
+	}
+}
+
 func main() {
 	broker := flag.String("broker", "localhost:9092", "")
 	app := flag.String("app", "go-totals", "")
@@ -45,6 +58,7 @@ func main() {
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
+	job := flag.String("job", "totals", "totals or sketches")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
 	log.SetFlags(log.Lmicroseconds)
@@ -54,6 +68,10 @@ func main() {
 	if *unsafe {
 		g = gokstreams.AtLeastOnce
 	}
+	process, stores := totals(*out), []string{"totals"}
+	if *job == "sketches" {
+		process, stores = sketches(*out), sketchStores
+	}
 	if *service {
 		stopped := make(chan struct{})
 		defer func() { <-stopped; log.Print("service and totals both stopped cleanly") }()
@@ -62,17 +80,8 @@ func main() {
 	err := gokstreams.Run(ctx, gokstreams.Config{
 		Logf:    log.Printf,
 		Workers: *members,
-		Brokers: strings.Split(*broker, ","), App: *app, Inputs: []string{*in}, Stores: []string{"totals"}, TxnTimeout: *txn, Guarantee: g,
-		Process: func(c *gokstreams.Context, r *kgo.Record) error {
-			v, err := strconv.ParseInt(string(r.Value), 10, 64)
-			if err != nil {
-				return err
-			}
-			total := Add(c.Get("totals", r.Key), v)
-			c.Put("totals", r.Key, total)
-			c.Emit(*out, r.Key, total)
-			return nil
-		},
+		Brokers: strings.Split(*broker, ","), App: *app, Inputs: []string{*in}, Stores: stores, TxnTimeout: *txn, Guarantee: g,
+		Process: process,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {
 				log.Printf("CRASH %s", p)
