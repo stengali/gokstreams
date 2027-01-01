@@ -191,3 +191,8 @@ To see workers declared dead within seconds, set
 
 Apache Kafka is a trademark of the Apache Software Foundation. This project is
 not affiliated with it.
+
+## Licence
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The libraries it
+depends on are under the Apache 2.0, BSD and MIT licences.

@@ -1,0 +1,6 @@
+gokstreams
+Copyright 2026 stengali
+
+This product uses, but does not include, the libraries listed in go.mod. Programs
+built with it contain them. They come under the Apache 2.0, BSD and MIT licences;
+Apache DataSketches and the Prometheus libraries have NOTICE files of their own.
