@@ -17,6 +17,7 @@ import (
 // task is the work and the state for one partition number.
 type task struct {
 	partition int32
+	of        int // how many tasks the member had, this one included
 	disk      *disk
 	stores    map[string]*store
 	ids       map[string]topicID                 // of the changelogs, by store
@@ -373,7 +374,7 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 	m.cl.RemoveConsumePartitions(drop)
 	for _, p := range target {
 		if m.tasks[p] == nil {
-			t := &task{partition: p, late: map[lateKey]func() ([]byte, error){}}
+			t := &task{partition: p, of: len(target), late: map[lateKey]func() ([]byte, error){}}
 			var tctx context.Context
 			tctx, t.cancel = context.WithCancel(ctx)
 			m.tasks[p] = t
@@ -452,7 +453,7 @@ func (m *member) activate() {
 // the rest is read. It is written to disk while reading: a restore that is cut
 // short goes on from there the next time.
 func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
-	t.disk, err = openDisk(m.cfg, t.partition)
+	t.disk, err = openDisk(m.cfg, t.partition, t.of)
 	if err != nil {
 		return 0, err
 	}

@@ -38,7 +38,7 @@ func (b *bench) check(err error) {
 
 // open starts from what is on disk and reads the rest of the changelog.
 func (b *bench) open() {
-	d, err := openDisk(b.cfg, 0)
+	d, err := openDisk(b.cfg, 0, 1)
 	b.check(err)
 	b.s = newStore(d, "s")
 	b.c = &Context{t: &task{stores: map[string]*store{"s": b.s}}}
@@ -233,5 +233,16 @@ func BenchmarkTotals(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Pebble takes write buffers out of the cache. With a fixed size, a few
+// partitions left none of it, and a long run slowed down about four times.
+func TestWriteBuffersLeaveACache(t *testing.T) {
+	for _, tasks := range []int{1, 2, 6, 30} {
+		cfg := &Config{CacheBytes: 64 << 20, Workers: 2}
+		if used := 3 * int64(tasks) * 2 * int64(writeBuffer(cfg, tasks)); used > cfg.CacheBytes/2 {
+			t.Errorf("%d tasks: buffers take %d of %d bytes", tasks, used, cfg.CacheBytes)
+		}
 	}
 }

@@ -35,11 +35,20 @@ func (silent) Fatalf(f string, a ...any) {
 	panic("gokstreams: local state: " + fmt.Sprintf(f, a...))
 }
 
-func openDisk(cfg *Config, partition int32) (*disk, error) {
+// writeBuffer is the size of a task's Pebble write buffer, of which it may have
+// two or three. Pebble takes them out of the shared cache: with its usual fixed
+// size a few partitions leave no cache at all, and every read goes to disk.
+func writeBuffer(cfg *Config, tasks int) uint64 {
+	n := cfg.CacheBytes / int64(8*max(tasks, 1)*max(cfg.Workers, 1))
+	return uint64(min(max(n, 128<<10), 16<<20))
+}
+
+// openDisk opens the state of one of a member's tasks.
+func openDisk(cfg *Config, partition int32, tasks int) (*disk, error) {
 	o := &pebble.Options{
 		Cache:        cfg.cache,
 		DisableWAL:   true,
-		MemTableSize: 16 << 20,
+		MemTableSize: writeBuffer(cfg, tasks),
 		Logger:       silent{},
 	}
 	for i := range o.Levels {

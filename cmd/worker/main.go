@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -65,6 +66,7 @@ func main() {
 	log.SetFlags(log.Lmicroseconds)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go memory(ctx)
 	g := gokstreams.ExactlyOnce
 	if *unsafe {
 		g = gokstreams.AtLeastOnce
@@ -84,6 +86,11 @@ func main() {
 	case "table":
 		inputs = append(inputs, *in+"-right")
 		process, stores = joinTable(*in, inputs[1], *out), []string{"table"}
+	}
+	work := process
+	process = func(c *gokstreams.Context, r *kgo.Record) error {
+		processed.Add(1)
+		return work(c, r)
 	}
 	if *pace > 0 {
 		fast, n := process, 0
@@ -150,6 +157,33 @@ func serve(ctx context.Context) {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			took = append(took, time.Since(start))
+		}
+	}
+}
+
+// processed counts calls, including those of transactions that fail later.
+var processed atomic.Int64
+
+// memory logs, where /proc exists, what the process uses now and has used at most.
+func memory(ctx context.Context) {
+	for {
+		b, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			return
+		}
+		var now, peak string
+		for line := range strings.Lines(string(b)) {
+			if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
+				now = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+				peak = strings.TrimSpace(v)
+			}
+		}
+		log.Printf("LOAD memory now %s, peak %s; processed %d", now, peak, processed.Load())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }

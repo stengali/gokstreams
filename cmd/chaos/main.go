@@ -46,6 +46,9 @@ var (
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
 	fnvKeys  = flag.Bool("fnv-keys", false, "spread input keys as Sarama-based programs do, not as Java does")
+	batch    = flag.Int("batch", 200, "records per input transaction")
+	final    = flag.Bool("final-only", false, "check only last totals and the number of results, which takes far less memory")
+	run      = flag.Duration("run", 30*time.Second, "with -prefill, how long to hurt the workers")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
 	logs     = flag.String("logs", "/tmp/chaos-logs", "")
@@ -59,6 +62,9 @@ func must(err error) {
 
 func main() {
 	flag.Parse()
+	if *calm {
+		*crash = 0
+	}
 	log.SetFlags(log.Ltime)
 	if flag.Arg(0) == "check" {
 		want := recount()
@@ -108,7 +114,7 @@ func main() {
 		}
 	}
 	if *prefill {
-		time.Sleep(d)
+		time.Sleep(*run)
 	} else {
 		feed(d)
 	}
@@ -157,6 +163,9 @@ func checkJob(topic string, want *truth) bool {
 	case "windows":
 		return checkWindows(topic, strings.HasSuffix(topic, "-java"))
 	}
+	if *final {
+		return checkFinal(topic, want)
+	}
 	return check(topic, want)
 }
 
@@ -179,7 +188,7 @@ func outOfOrder() time.Duration {
 // client. Whether that transaction counted does not matter: the truth is
 // recounted later from what Kafka kept.
 func feed(d time.Duration) {
-	tick := time.NewTicker(time.Second * batch / time.Duration(*rate))
+	tick := time.NewTicker(time.Second * time.Duration(*batch) / time.Duration(*rate))
 	defer tick.Stop()
 	for end := time.Now().Add(d); time.Now().Before(end); {
 		if err := feedUntil(end, tick.C); err != nil {
@@ -188,8 +197,6 @@ func feed(d time.Duration) {
 		}
 	}
 }
-
-const batch = 200
 
 func feedUntil(end time.Time, tick <-chan time.Time) error {
 	var hasher kgo.PartitionerHasher // nil is Java's
@@ -208,7 +215,7 @@ func feedUntil(end time.Time, tick <-chan time.Time) error {
 		}
 		commit := rand.IntN(10) > 0
 		var failed kgo.FirstErrPromise
-		for range batch {
+		for range *batch {
 			topic := *in
 			if twoInputs() && rand.IntN(2) == 0 {
 				topic += "-right"
@@ -319,7 +326,7 @@ func (g *crew) hurt(stop chan struct{}) {
 
 func (g *crew) catchUp(adm *kadm.Client, last map[string]map[int32]int64) error {
 	var behind int64
-	for end := time.Now().Add(*patience); time.Now().Before(end); time.Sleep(time.Second) {
+	for end := time.Now().Add(*patience); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
 		os, err := adm.FetchOffsets(context.Background(), g.app)
 		if err != nil {
 			continue
@@ -347,24 +354,62 @@ func (g *crew) stopAll() {
 	}
 }
 
+type sums struct{ n, sum, h int64 }
+
+func (s sums) String() string { return fmt.Sprintf("%d,%d,%d", s.n, s.sum, s.h) }
+
+// checkFinal compares the last total of every key and the number of results.
+func checkFinal(topic string, want *truth) bool {
+	got := make(map[string]sums, len(want.final))
+	n, jumps := 0, 0
+	read(topic, func(r *kgo.Record) {
+		n++
+		var s sums
+		f := strings.Split(string(r.Value), ",")
+		s.n, _ = strconv.ParseInt(f[0], 10, 64)
+		s.sum, _ = strconv.ParseInt(f[1], 10, 64)
+		s.h, _ = strconv.ParseInt(f[2], 10, 64)
+		if s.n != got[string(r.Key)].n+1 {
+			jumps++
+		}
+		got[string(r.Key)] = s
+	})
+	bad := 0
+	for k, w := range want.final {
+		if got[k] != w {
+			bad++
+		}
+	}
+	ok := bad == 0 && jumps == 0 && n == want.records && len(got) == len(want.final)
+	verdict := "PASS"
+	if !ok {
+		verdict = "FAIL"
+	}
+	log.Printf("%s %s: %d input records, %d results, %d keys; wrong final totals %d, counts that did not go up by one %d", verdict, topic, want.records, n, len(want.final), bad, jumps)
+	return ok
+}
+
 // truth is a straight recount of the input, sharing no code with the library.
 type truth struct {
-	history map[string][]string        // per key, the total after each record
+	history map[string][]string // per key, the total after each record
+	final   map[string]sums
 	last    map[string]map[int32]int64 // last real record per input partition
 	records int
 }
 
 func recount() *truth {
 	t := &truth{history: map[string][]string{}, last: map[string]map[int32]int64{*in: {}}}
-	type st struct{ n, sum, h int64 }
-	now := map[string]st{}
+	now := map[string]sums{}
+	t.final = now
 	read(*in, func(r *kgo.Record) {
 		v, err := strconv.ParseInt(string(r.Value), 10, 64)
 		must(err)
 		s := now[string(r.Key)]
-		s = st{s.n + 1, s.sum + v, s.h*31 + v}
+		s = sums{s.n + 1, s.sum + v, s.h*31 + v}
 		now[string(r.Key)] = s
-		t.history[string(r.Key)] = append(t.history[string(r.Key)], fmt.Sprintf("%d,%d,%d", s.n, s.sum, s.h))
+		if !*final {
+			t.history[string(r.Key)] = append(t.history[string(r.Key)], s.String())
+		}
 		t.last[*in][r.Partition] = r.Offset
 		t.records++
 	})
@@ -425,7 +470,7 @@ func check(topic string, want *truth) bool {
 
 // read passes every committed record of a topic to fn.
 func read(topic string, fn func(*kgo.Record)) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.ConsumeTopics(topic), kgo.KeepControlRecords(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()))
