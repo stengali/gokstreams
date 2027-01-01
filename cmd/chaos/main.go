@@ -10,6 +10,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"math/rand/v2"
 	"os"
@@ -43,6 +44,8 @@ var (
 	jobName  = flag.String("job", "totals", "totals, sketches, windows, join or table")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
+	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
+	fnvKeys  = flag.Bool("fnv-keys", false, "spread input keys as Sarama-based programs do, not as Java does")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
 	logs     = flag.String("logs", "/tmp/chaos-logs", "")
@@ -189,8 +192,12 @@ func feed(d time.Duration) {
 const batch = 200
 
 func feedUntil(end time.Time, tick <-chan time.Time) error {
+	var hasher kgo.PartitionerHasher // nil is Java's
+	if *fnvKeys {
+		hasher = kgo.SaramaCompatHasher(func(b []byte) uint32 { h := fnv.New32a(); h.Write(b); return h.Sum32() })
+	}
 	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-feeder"),
-		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))
+		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(hasher)))
 	must(err)
 	defer cl.Close()
 	for ; time.Now().Before(end); <-tick {
@@ -284,7 +291,11 @@ func (g *crew) hurt(stop chan struct{}) {
 		}
 		g.mu.Lock()
 		p := g.procs[rand.IntN(len(g.procs))].Process
-		switch x := rand.IntN(10); {
+		x := rand.IntN(10)
+		if *only != "" {
+			x = map[string]int{"kill": 0, "freeze": 5, "stop": 9}[*only]
+		}
+		switch {
 		case x < 5:
 			g.expected.Store(p.Pid, true)
 			p.Signal(syscall.SIGKILL)
@@ -370,11 +381,20 @@ func check(topic string, want *truth) bool {
 	got := map[string][]string{}
 	n := 0
 	read(topic, func(r *kgo.Record) { n++; got[string(r.Key)] = append(got[string(r.Key)], string(r.Value)) })
-	badFinal, badHistory, example := 0, 0, ""
+	badFinal, badHistory, high, low, example := 0, 0, 0, 0, ""
 	for k, w := range want.history {
 		g := got[k]
 		if len(g) == 0 || g[len(g)-1] != w[len(w)-1] {
 			badFinal++
+			n := 0 // the count in the last total
+			if len(g) > 0 {
+				fmt.Sscanf(g[len(g)-1], "%d,", &n)
+			}
+			if n > len(w) {
+				high++
+			} else if n < len(w) {
+				low++
+			}
 			if example == "" && len(g) > 0 {
 				example = fmt.Sprintf("%s should be %s, got %s", k, w[len(w)-1], g[len(g)-1])
 			}
@@ -398,8 +418,8 @@ func check(topic string, want *truth) bool {
 	if !ok {
 		verdict = "FAIL"
 	}
-	log.Printf("%s %s: %d input records, %d results, %d keys; wrong final totals %d, wrong histories %d, unknown keys %d. %s",
-		verdict, topic, want.records, n, len(want.history), badFinal, badHistory, extra, example)
+	log.Printf("%s %s: %d input records, %d results, %d keys; wrong final totals %d (%d count too much, %d too little), wrong histories %d, unknown keys %d. %s",
+		verdict, topic, want.records, n, len(want.history), badFinal, high, low, badHistory, extra, example)
 	return ok
 }
 
