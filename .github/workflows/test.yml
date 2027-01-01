@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [registry, iceberg, examples/tracing]
+        module: [registry, iceberg, examples/tracing, examples/dashboard]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6

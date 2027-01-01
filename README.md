@@ -97,6 +97,12 @@ takes that long to go on. That time is a setting of Kafka, see
 
 To clean up: `docker rm -f try-kafka`.
 
+**Something to look at:** [examples/dashboard](examples/dashboard/main.go) counts invented
+coffee orders and shows the totals live from StarRocks. A button kills workers, and
+the same code runs beside it with transactions turned off.
+
+![The dashboard after killing a worker](examples/dashboard/page.png)
+
 Two add-ons are modules of their own, so that their many dependencies stay out of
 programs that do not use them:
 
@@ -467,7 +473,10 @@ Smaller runs, all with every total right:
 
 To see workers declared dead within seconds, set
 `group.streams.min.session.timeout.ms=3000` and
-`group.streams.session.timeout.ms=6000` on the broker.
+`group.streams.session.timeout.ms=6000` on the broker. A worker killed in the middle
+of a transaction also holds up its successor until Kafka cancels that transaction:
+after `Config.TxnTimeout`, and then up to 10 seconds more, unless the broker has
+`transaction.abort.timed.out.transaction.cleanup.interval.ms=1000`.
 
 ## Known problems and missing parts
 

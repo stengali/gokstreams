@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coffee orders, live</title>
+<style>
+:root { --page: #f9f9f9; --card: #fff; --ink: #191919; --quiet: #666; --line: #e7e7e7; --bar: #257de0; --good: #0aac23; --bad: #dc3c3d; color-scheme: light dark }
+@media (prefers-color-scheme: dark) { :root { --page: #0b0b0b; --card: #191919; --ink: #efefef; --quiet: #9c9c9c; --line: #303030; --bar: #338ced } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.45 system-ui, sans-serif }
+main { max-width: 1120px; margin: 0 auto; padding: 28px 24px; display: grid; gap: 20px }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center }
+h1 { font-size: 26px; margin: 0; flex: 1 1 260px }
+h2 { font-size: 17px; margin: 0 }
+p { margin: 2px 0 0; color: var(--quiet) }
+button { font: inherit; font-weight: 600; padding: 9px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer }
+button.main { background: var(--bad); border-color: var(--bad); color: #fff }
+button:focus-visible { outline: 3px solid var(--bar); outline-offset: 2px }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 20px }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px }
+.big { font-size: 52px; font-weight: 650; line-height: 1.15; margin-top: 14px; font-variant-numeric: tabular-nums }
+.verdict { font-weight: 600; font-size: 19px }
+.verdict::before { content: "✓ "; color: var(--good) }
+.verdict.wrong::before { content: "✕ "; color: var(--bad) }
+.workers { display: flex; gap: 10px; margin-top: 16px }
+.workers div { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 14px }
+@media (max-width: 500px) { .workers { gap: 6px } .workers div { font-size: 12px; padding: 6px } }
+.workers div::before { content: "●"; color: var(--good); margin-right: 6px }
+.workers .dead { border-color: var(--bad) }
+.workers .dead::before { content: "✕"; color: var(--bad) }
+table { width: 100%; border-collapse: collapse; margin-top: 12px }
+th { text-align: left; font-weight: 400; color: var(--quiet); font-size: 14px }
+th, td { padding: 5px 12px 5px 0; white-space: nowrap }
+th.n, td.n { text-align: right; font-variant-numeric: tabular-nums }
+td.b { width: 60%; padding-right: 0 }
+td.b i { display: block; height: 18px; background: var(--bar); border-radius: 0 4px 4px 0; transition: width .5s }
+</style>
+<main>
+<header>
+	<h1>Coffee orders, live</h1>
+	<button id="pause">Pause orders</button>
+	<button id="kill" class="main">Kill a worker</button>
+</header>
+<p><b id="sent" style="color:var(--ink)">0</b> orders sent to Kafka. Two groups of three workers count them with the same code.</p>
+<div class="two" id="groups"></div>
+<section>
+	<h2>Sales by item, from StarRocks</h2>
+	<p>StarRocks reads the totals of gokstreams from Kafka every few seconds.</p>
+	<table><thead><tr><th>Item<th class="n">Orders<th class="n">Sales<th></thead><tbody id="table"></tbody></table>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id), num = n => n.toLocaleString("en-US")
+const groups = { exact: ["gokstreams", "Results, memory and position saved together"], loose: ["The same, transactions off", "Position saved after the results"] }
+$("groups").innerHTML = Object.entries(groups).map(([k, [h, p]]) => `<section id="${k}"><h2>${h}</h2><p>${p}</p>
+	<div class="big">0</div><div class="verdict">waiting for orders</div><p class="wait">&nbsp;</p><div class="workers"></div></section>`).join("")
+$("kill").onclick = () => fetch("/kill", { method: "POST" })
+$("pause").onclick = () => fetch("/pause", { method: "POST" })
+async function show() {
+	const s = await (await fetch("/state")).json()
+	$("sent").textContent = num(s.sent)
+	$("pause").textContent = s.paused ? "Resume orders" : "Pause orders"
+	for (const k in groups) {
+		const box = $(k), { orders, extra } = s[k], v = box.querySelector(".verdict")
+		box.querySelector(".big").textContent = num(orders)
+		v.textContent = !orders ? "waiting for orders" : extra ? `${num(Math.abs(extra))} ${extra > 0 ? "counted twice" : "missing"}` : "every order counted once"
+		const wait = s.sent - orders + extra
+		box.querySelector(".wait").textContent = wait > 300 ? `${num(wait)} orders waiting to be counted` : "up to date"
+		v.classList.toggle("wrong", extra != 0)
+		box.querySelector(".workers").innerHTML = s.workers.filter(w => w.mode == k)
+			.map(w => `<div class="${w.alive ? "" : "dead"}">Worker ${w.name}${w.alive ? "" : " killed"}</div>`).join("")
+	}
+	const most = Math.max(1, ...(s.table || []).map(t => t.cents))
+	$("table").innerHTML = (s.table || []).map(t => `<tr><td>${t.item}<td class="n">${num(t.orders)}<td class="n">$${num(Math.round(t.cents / 100))}<td class="b"><i style="width:${100 * t.cents / most}%"></i>`).join("")
+}
+(async function loop() { try { await show() } catch {} setTimeout(loop, 200) })()
+</script>
