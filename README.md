@@ -22,6 +22,36 @@ state, and emit results. The library looks after the rest:
 ([examples/inside-service](examples/inside-service)). The processing code is the
 same in both.
 
+## Sketches: small, approximate answers
+
+The [sketch](sketch) package answers questions that would otherwise need every
+record kept. The algorithms are those of
+[Apache DataSketches](https://github.com/apache/datasketches-go); this library
+adds saving, recovery and exactly-once counting.
+
+| Question | Use | Size per key |
+| --- | --- | --- |
+| How many different users? | `NewDistinct` (HyperLogLog) | about 2 KB |
+| How often this item? | `NewCountMin` | 64 KB for 4 x 2048 |
+| Which items most? | `NewTop` | depends on the items |
+| What is the median, the 99% value? | `NewQuantiles` (KLL) | a few KB |
+
+```go
+var visitors = sketch.NewDistinct("visitors", 12)
+
+func process(c *gokstreams.Context, r *kgo.Record) error {
+	seen, err := visitors.Get(c, pageOf(r))
+	if err != nil {
+		return err
+	}
+	return seen.Add(r.Key)
+}
+```
+
+State is written once per commit, in 512-byte pages, and only pages that changed.
+One 64 KB Count-Min sketch fed 130 records a second wrote about 30 KB a second
+this way.
+
 ## How it is tested
 
 `cmd/chaos` writes input while it kills workers with `kill -9`, freezes them
@@ -41,6 +71,10 @@ Smaller runs, all with every total right:
   killed with `kill -9` and restarted once, on top of the worker kills.
 - **Inside a service:** two groups of three processes, two members each, in the
   same process as an HTTP server, 44,000 records. No HTTP request failed.
+- **Sketches:** two groups on three brokers, 28 kills, freezes, stops and
+  crashes. The HyperLogLog and Count-Min state was identical, bit for bit, to one
+  built without any crash. The top list and the quantiles had counted every record
+  once. The group without transactions failed the same check.
 - **One broker, killed mid-run:** see the first known problem below.
 
     go build -o bin/ ./cmd/...
