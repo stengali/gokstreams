@@ -4,10 +4,13 @@
 #   ROLE (kafka, work or control), INDEX (from 0), START (seconds since 1970),
 #   KAFKA (addresses of the three Kafka machines), and optionally
 #   FLAGS (more flags for soak), HEAP (for Kafka), REBOOT (see soak -reboot) and
-#   BUCKET (at Amazon, for the report and the logs).
+#   BUCKET (s3://... or gs://..., for the report and the logs)
+#   and REPORT (another one for the report).
+# With a file as its argument it reads that instead of env, so that a machine can
+# have two roles, each run by a service of its own.
 set -eu
 cd /opt/soak
-set -a; . ./env; set +a
+set -a; . "${1:-./env}"; set +a
 export PATH=/opt/soak:$PATH
 read -r -a ips <<< "$KAFKA"
 brokers=$(printf '%s:9092,' "${ips[@]}")
@@ -15,10 +18,14 @@ common=(-broker "${brokers%,}" -start "$START" -machine "$INDEX" -dir /var/lib/s
 mkdir -p /var/lib/soak /var/lib/kafka
 
 if [ -n "${BUCKET:-}" ]; then
+	copy() { case $BUCKET in gs:*) gcloud storage cp --quiet "$@" ;; *) aws s3 cp --quiet "$@" ;; esac > /dev/null 2>&1 || true; }
 	(for ((n = 0; ; n++)); do
 		sleep 300
-		[ ! -e /var/lib/soak/report.txt ] || aws s3 cp --quiet /var/lib/soak/report.txt "s3://$BUCKET/report.txt" || true
-		[ $((n % 12)) != 0 ] || aws s3 sync --quiet /var/lib/soak "s3://$BUCKET/logs/$ROLE$INDEX" --exclude "*" --include "*.log" || true
+		if [ $ROLE = control ]; then copy /var/lib/soak/report.txt "${REPORT:-$BUCKET}/report.txt"; fi
+		if [ $((n % 12)) = 0 ]; then
+			tar cz -C /var/lib/soak --exclude state --exclude checker.gob --exclude '*.new' . > /tmp/logs-$ROLE.tgz 2> /dev/null || true
+			copy /tmp/logs-$ROLE.tgz "$BUCKET/logs/$ROLE$INDEX.tgz"
+		fi
 	done) &
 fi
 

@@ -2,6 +2,7 @@
 # rehearse.sh [HOURS [HOUR]]: the long test on one computer, with a container for
 # each of the six machines. HOUR is how long an hour of the plan takes, 1m if not
 # given. Needs Docker and a Kafka release: KAFKA_TGZ=/path/kafka_2.13-4.4.0.tgz
+# With FOUR=1 one container does all but Kafka, as in google.sh.
 #
 #   docker exec soak-control cat /var/lib/soak/report.txt    how it goes
 #   rehearse.sh stop                                         removes everything
@@ -23,20 +24,29 @@ docker build -q -t soak ${BUILD_ARGS:-} "$build" > /dev/null
 
 docker network create --subnet 10.77.0.0/16 soak > /dev/null
 start=$(($(date +%s) + 40))
-run() { # name, address, role, index
-	docker create -q --name "$1" --hostname "$1" --network soak --ip "$2" --cap-add NET_ADMIN --restart always soak > /dev/null
-	cat > "$build/env" <<V
-ROLE=$3
-INDEX=$4
+run() { # name, address, index, roles
+	local name=$1 address=$2 index=$3 role command=
+	shift 3
+	for role; do command+="(while :; do /opt/soak/machine.sh /opt/soak/env-$role; [ $role = control ] || pkill -9 -x worker; sleep 2; done) & "; done
+	[ $# -gt 1 ] && command+=wait || command="exec /opt/soak/machine.sh /opt/soak/env-$1"
+	docker create -q --name "$name" --hostname "$name" --network soak --ip "$address" --cap-add NET_ADMIN --restart always soak bash -c "$command" > /dev/null
+	for role; do
+		cat > "$build/env" <<V
+ROLE=$role
+INDEX=$index
 START=$start
 KAFKA="10.77.1.10 10.77.2.10 10.77.3.10"
 HEAP=1g
-FLAGS="-hour $hour -hours $hours -recover 90s -cut 15s ${FLAGS:-}"
+FLAGS="-machines $machines -hour $hour -hours $hours -recover 90s -cut 15s ${FLAGS:-}"
 V
-	docker cp -q "$build/env" "$1:/opt/soak/env"
-	docker start "$1" > /dev/null
+		docker cp -q "$build/env" "$name:/opt/soak/env-$role"
+	done
+	docker start "$name" > /dev/null
 }
-for i in 1 2 3; do run soak-kafka$i 10.77.$i.10 kafka $((i - 1)); done
-for i in 1 2; do run soak-worker$i 10.77.$i.20 work $((i - 1)); done
-run soak-control 10.77.3.20 control 0
+[ -n "${FOUR:-}" ] && machines=1 || machines=2
+for i in 1 2 3; do run soak-kafka$i 10.77.$i.10 $((i - 1)) kafka; done
+if [ $machines = 1 ]; then run soak-control 10.77.3.20 0 work control; else
+	for i in 1 2; do run soak-worker$i 10.77.$i.20 $((i - 1)) work; done
+	run soak-control 10.77.3.20 0 control
+fi
 echo "started; the input begins at $(date -d @$start +%T) and ends after $hours times $hour"

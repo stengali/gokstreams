@@ -2,6 +2,7 @@ package gokstreams
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -215,12 +216,39 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 }
 
 // commitOrUndo commits, or takes everything back if Async brought up a record that
-// belongs in the dead letter topic.
+// belongs in the dead letter topic, or if Kafka did not take the results in time.
+//
+// The latter happens when a broker dies: Kafka needs some seconds to notice, and
+// until then its partitions take nothing. Starting over as a new member would also
+// be right, but then the partitions change hands and that takes seconds more.
 func (m *member) commitOrUndo(ctx context.Context) (undone bool, err error) {
-	if err := m.commit(ctx); err != errUndo {
-		return false, err
+	err = m.commit(ctx)
+	var slow *notInTime
+	switch {
+	case err == errUndo:
+		return true, m.undo(ctx)
+	case errors.As(err, &slow) && m.cfg.Guarantee == ExactlyOnce && ctx.Err() == nil:
+		if m.undo(ctx) != nil {
+			return false, err
+		}
+		m.cfg.Logf("took back a transaction and doing it again: %v", err)
+		return true, nil
 	}
-	return true, m.undo(ctx)
+	return false, err
+}
+
+// notInTime says that time ran out before the commit was asked for. So it is
+// certain that the transaction has not been committed.
+type notInTime struct{ err error }
+
+func (e *notInTime) Error() string { return e.err.Error() }
+func (e *notInTime) Unwrap() error { return e.err }
+
+func inTime(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &notInTime{err}
+	}
+	return err
 }
 
 func (m *member) allAnswers(ctx context.Context, most int) error {
@@ -458,8 +486,12 @@ func (m *member) commit(ctx context.Context) error {
 		}
 	}
 	m.cfg.Hook("before-flush")
-	if err := m.cl.Flush(ctx); err != nil {
-		return fmt.Errorf("flush: %w", err)
+	// Kafka gives up on the transaction at its timeout. Before that there must be
+	// time left to take it back ourselves.
+	before, cancel := context.WithDeadline(ctx, later(m.since.Add(m.cfg.TxnTimeout*4/5), start.Add(m.cfg.TxnTimeout/2)))
+	defer cancel()
+	if err := m.cl.Flush(before); err != nil {
+		return inTime(fmt.Errorf("flush: %w", err))
 	}
 	if p := m.prodErr.Load(); p != nil {
 		return *p
@@ -469,8 +501,8 @@ func (m *member) commit(ctx context.Context) error {
 	// so then the position is saved on its own. Nothing else needs to match it.
 	txn := eos && m.produced
 	if len(m.dirty) > 0 {
-		if err := m.g.commit(ctx, m.cl, m.dirty, m.txnID, txn); err != nil {
-			return fmt.Errorf("save position: %w", err)
+		if err := m.g.commit(before, m.cl, m.dirty, m.txnID, txn); err != nil {
+			return inTime(fmt.Errorf("save position: %w", err))
 		}
 	}
 	m.cfg.Hook("after-position")
@@ -499,6 +531,13 @@ func (m *member) commit(ctx context.Context) error {
 	m.inTxn = false
 	m.dirty = map[string]map[int32]int64{}
 	return nil
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // keep puts on disk what has just been committed, in one step for onlookers.

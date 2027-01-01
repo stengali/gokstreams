@@ -107,7 +107,7 @@ INDEX=$index
 START=$start
 KAFKA="10.77.1.10 10.77.2.10 10.77.3.10"
 FLAGS="-hours $hours ${FLAGS:-}"
-BUCKET=$bucket
+BUCKET=s3://$bucket
 REBOOT="echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger"
 V
 cat > /etc/systemd/system/soak.service <<S

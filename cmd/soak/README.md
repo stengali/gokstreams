@@ -1,7 +1,7 @@
 # The long test
 
 `cmd/chaos` breaks things for minutes on one machine. `cmd/soak` does it for
-days on six:
+days on six (or four, with one for all but Kafka):
 
 - three machines run Kafka
 - two run the workers of four jobs: totals, windows, a join and patterns of
@@ -39,6 +39,10 @@ The first rehearsal found wrong totals. The cause was
 Kafka 4.4 that shows when a broker is back within seconds of a crash. Brokers now
 stay away for 15 seconds here (`-back`). With `-back 0` the mistake can come back.
 
+Two rehearsals then passed: 38 hours of 45 seconds on six containers, and 17 on
+four (`FOUR=1`). Work went on at most 23 seconds after a fault. About 9 of those
+are the time Kafka needs to notice that a broker is dead.
+
 ## Running it
 
 On one computer, with Docker, an hour of the plan squeezed into 45 seconds:
@@ -47,7 +51,15 @@ On one computer, with Docker, an hour of the plan squeezed into 45 seconds:
     docker exec soak-control cat /var/lib/soak/report.txt
     cmd/soak/deploy/rehearse.sh stop
 
-On six rented machines at Amazon, **which costs money**: see `deploy/aws.sh`. So
-far that script has only been run against an imitation of Amazon, never the real
-one. On other machines, give each a directory `/opt/soak` as described in
+On rented machines, **which costs money** unless a free trial pays:
+
+- `deploy/google.sh` uses four machines at Google Cloud, which is what fits into
+  its free trial. Three run Kafka in three data centres, one does the rest.
+- `deploy/aws.sh` uses six machines at Amazon.
+
+Each says at its top what it makes, and both make sure that the machines are
+deleted at the end even if nobody looks. Neither has been run for real yet, only
+against imitations.
+
+On other machines, give each a directory `/opt/soak` as described in
 `deploy/machine.sh` and run that.
