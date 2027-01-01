@@ -52,6 +52,30 @@ State is written once per commit, in 512-byte pages, and only pages that changed
 One 64 KB Count-Min sketch fed about 440 records a second wrote about 30 KB a second
 this way.
 
+## Time windows and joins
+
+`Windowed` keeps one object per key and time window, with fixed or overlapping
+windows, a grace period for records that arrive late, and a callback that gets
+each window's final value exactly once. It works with the sketches too: different
+users per page per five minutes, for instance.
+
+```go
+perMinute := &gokstreams.Windowed[*sketch.Distinct]{
+	Object: sketch.NewDistinct("visitors", 12),
+	Size:   time.Minute,
+	Grace:  10 * time.Second,
+	Closed: func(c *gokstreams.Context, page []byte, w gokstreams.Window, v *sketch.Distinct) error {
+		n, err := v.Estimate()
+		c.Emit("visitors-per-minute", page, fmt.Appendf(nil, "%v %.0f", w.Start, n))
+		return err
+	},
+}
+```
+
+`JoinStreams` pairs records of two topics that happened close together.
+`JoinTable` looks each record up in a table kept by another topic. Inputs are
+read in order of record time as far as they are already written.
+
 ## How it is tested
 
 `cmd/chaos` writes input while it kills workers with `kill -9`, freezes them
@@ -75,6 +99,15 @@ Smaller runs, all with every total right:
   crashes. The HyperLogLog and Count-Min state was identical, bit for bit, to one
   built without any crash. The top list and the quantiles had counted every record
   once. The group without transactions failed the same check.
+- **Windows, joins:** two groups each on three brokers, compared with a slow and
+  obvious recount, and with Java Kafka Streams on the same input.
+
+  | | Results expected | Worker kills, freezes, stops, crashes | Java agrees |
+  | --- | --- | --- | --- |
+  | Overlapping windows | 7,437 windows, 2,356 late arrivals | 25 | yes, on all windows |
+  | Join of two streams | 241,777 pairs | 22 | yes, on all pairs |
+  | Join with a table | 15,228 records | 16 | not run |
+
 - **One broker, killed mid-run:** see the first known problem below.
 
     go build -o bin/ ./cmd/...
@@ -94,7 +127,10 @@ To see workers declared dead within seconds, set
   names the blocked partition and the admin command that frees it. In testing,
   all totals were right after running those commands. It did not happen in the
   three-broker run.
-- Time windows and joins are not written yet.
+- Joins report matches only: no "left" or "outer" joins yet. There are no session
+  windows.
+- Windows close when newer records arrive. In a partition that goes quiet, the
+  last windows stay open.
 - State lives in memory only, and a new owner reads all of it back.
 - Not tested with large state, long runs, or brokers on separate machines.
 
