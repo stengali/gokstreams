@@ -24,7 +24,8 @@ type topicID = [16]byte
 // the changelog is the log.
 type disk struct {
 	db  *pebble.DB
-	err error // the first failure; nothing may be committed after it
+	r   pebble.Reader // db, or a snapshot of it
+	err error         // the first failure; nothing may be committed after it
 }
 
 type silent struct{}
@@ -67,7 +68,7 @@ func openDisk(cfg *Config, partition int32, tasks int) (*disk, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open local state in %s: %w", dir, err)
 	}
-	return &disk{db: db}, nil
+	return &disk{db: db, r: db}, nil
 }
 
 func (d *disk) close() {
@@ -82,7 +83,7 @@ func (d *disk) fail(err error) {
 }
 
 func (d *disk) get(key string) []byte {
-	v, c, err := d.db.Get([]byte(key))
+	v, c, err := d.r.Get([]byte(key))
 	if err != nil {
 		if !errors.Is(err, pebble.ErrNotFound) {
 			d.fail(err)
@@ -97,7 +98,7 @@ func (d *disk) get(key string) []byte {
 // scan passes the keys from <= key < to in order. k and v are valid only
 // during the call.
 func (d *disk) scan(from, to string, fn func(k, v []byte) error) error {
-	it, err := d.db.NewIter(&pebble.IterOptions{LowerBound: []byte(from), UpperBound: []byte(to)})
+	it, err := d.r.NewIter(&pebble.IterOptions{LowerBound: []byte(from), UpperBound: []byte(to)})
 	if err != nil {
 		return err
 	}

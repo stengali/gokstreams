@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -61,14 +63,21 @@ type Config struct {
 	// process holds all the latest values in memory. See Context.Global.
 	Global []string
 
+	// Endpoint is where other processes of this App can reach this one, as
+	// host:port. Only needed to find state with App.View, see NotHere. The
+	// library passes it on and never connects to it.
+	Endpoint string
+
 	// Tick, if set, is called about every TickEvery (default one second) by the
 	// clock on the wall, for each partition that has ever had a record. What
 	// it does to state and results is as safe as in Process.
 	Tick      func(c *Context, now time.Time) error
 	TickEvery time.Duration
 
-	inputs []string // Inputs and the topics of Regroup
-	global *globals
+	endpoint *kmsg.StreamsGroupHeartbeatRequestUserEndpoint
+	inputs   []string // Inputs and the topics of Regroup
+	global   *globals
+	app      *App
 
 	CommitEvery time.Duration // default 100ms
 	TxnTimeout  time.Duration // default 10s; the longest a dead member can block its successor
@@ -178,7 +187,12 @@ func (c *Config) changelog(store string) string { return c.App + "-" + store + "
 //
 // Process may be called from several goroutines at once when Workers > 1, but
 // never for the same partition.
-func Run(ctx context.Context, cfg Config) error {
+func Run(ctx context.Context, cfg Config) error { return New(cfg).Run(ctx) }
+
+// Run is the package's Run. Call it once.
+func (a *App) Run(ctx context.Context) error {
+	cfg := a.cfg
+	cfg.app = a
 	if len(cfg.Brokers) == 0 || cfg.App == "" || len(cfg.Inputs) == 0 || cfg.Process == nil {
 		return errors.New("gokstreams: Brokers, App, Inputs and Process are required")
 	}
@@ -201,6 +215,14 @@ func Run(ctx context.Context, cfg Config) error {
 		if name == "" || len(name) > 200 {
 			return fmt.Errorf("gokstreams: bad store name %q", name)
 		}
+	}
+	if cfg.Endpoint != "" {
+		host, port, err := net.SplitHostPort(cfg.Endpoint)
+		n, perr := strconv.ParseUint(port, 10, 16)
+		if err != nil || perr != nil || host == "" {
+			return fmt.Errorf("gokstreams: Endpoint %q is not host:port", cfg.Endpoint)
+		}
+		cfg.endpoint = &kmsg.StreamsGroupHeartbeatRequestUserEndpoint{Host: host, Port: uint16(n)}
 	}
 	cfg.inputs = slices.Clone(cfg.Inputs)
 	for _, name := range slices.Sorted(maps.Keys(cfg.Regroup)) {

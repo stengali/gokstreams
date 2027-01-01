@@ -31,6 +31,9 @@ type task struct {
 	paused  map[string]bool
 	arrived time.Time
 
+	views    sync.WaitGroup // looks at the state that are going on
+	applying sync.RWMutex   // held while a commit goes to disk
+
 	ready  bool // state is rebuilt, records may be processed
 	cancel context.CancelFunc
 }
@@ -95,6 +98,7 @@ func runMember(ctx context.Context, cfg *Config) error {
 	m.preparing.Wait()
 	for _, t := range m.tasks {
 		if t.ready {
+			m.cfg.app.hide(t)
 			t.disk.close()
 		}
 	}
@@ -388,15 +392,25 @@ func (m *member) commit(ctx context.Context) error {
 		if !t.ready {
 			continue
 		}
-		for name, s := range t.stores {
-			if err := s.committed(t.ids[name], int(m.cfg.CacheBytes)/(len(m.tasks)*len(t.stores))); err != nil {
-				return fmt.Errorf("local state: %w", err)
-			}
+		if err := m.keep(t); err != nil {
+			return fmt.Errorf("local state: %w", err)
 		}
 	}
 	m.emptyRegroup()
 	m.inTxn = false
 	m.dirty = map[string]map[int32]int64{}
+	return nil
+}
+
+// keep puts on disk what has just been committed, in one step for onlookers.
+func (m *member) keep(t *task) error {
+	t.applying.Lock()
+	defer t.applying.Unlock()
+	for name, s := range t.stores {
+		if err := s.committed(t.ids[name], int(m.cfg.CacheBytes)/(len(m.tasks)*len(t.stores))); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -463,6 +477,7 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 		if !slices.Contains(target, p) {
 			t.cancel()
 			if t.ready {
+				m.cfg.app.hide(t)
 				t.disk.close()
 			}
 			delete(m.tasks, p)
@@ -534,6 +549,7 @@ func (m *member) activate() {
 				add[topic] = map[int32]kgo.Offset{t.partition: o}
 			}
 			t.ready, t.arrived = true, time.Now()
+			m.cfg.app.show(t)
 			t.queues, t.paused = map[string][]*kgo.Record{}, map[string]bool{}
 			m.cl.AddConsumePartitions(add)
 		default:
@@ -583,6 +599,7 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 	if err != nil {
 		return 0, err
 	}
+	m.cfg.app.learn(len(inputs[m.cfg.inputs[0]]))
 	for _, topic := range m.cfg.inputs {
 		o, _ := inputs.Lookup(topic, t.partition)
 		if o.Err != nil {

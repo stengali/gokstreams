@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
@@ -34,21 +35,40 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	app := gokstreams.New(gokstreams.Config{
+		Brokers:  []string{*broker},
+		App:      "order-counter",
+		Inputs:   []string{*in},
+		Stores:   []string{"counts"},
+		Process:  count,
+		Workers:  1, // leave the other cores to the service
+		Endpoint: *addr,
+		Logf:     log.Printf,
+	})
 	done := make(chan error, 1)
-	go func() {
-		done <- gokstreams.Run(ctx, gokstreams.Config{
-			Brokers: []string{*broker},
-			App:     "order-counter",
-			Inputs:  []string{*in},
-			Stores:  []string{"counts"},
-			Process: count,
-			Workers: 1, // leave the other cores to the service
-			Logf:    log.Printf,
-		})
-	}()
+	go func() { done <- app.Run(ctx) }()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	// The current count of a key, straight from the state. With several copies
+	// of this service running, each has some of the keys and knows who has the rest.
+	mux.HandleFunc("/counts/{key}", func(w http.ResponseWriter, r *http.Request) {
+		key := []byte(r.PathValue("key"))
+		var n []byte
+		err := app.View(key, func(v *gokstreams.View) (err error) {
+			n, err = v.Get("counts", key)
+			return err
+		})
+		var moved *gokstreams.NotHere
+		switch {
+		case errors.As(err, &moved) && moved.Endpoint != "":
+			http.Redirect(w, r, "http://"+moved.Endpoint+r.URL.Path, http.StatusTemporaryRedirect)
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		default:
+			w.Write(append(n, '\n'))
+		}
+	})
 	srv := &http.Server{Addr: *addr, Handler: mux}
 	go func() {
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {

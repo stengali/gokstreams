@@ -51,7 +51,7 @@ func totals(out string) gokstreams.Processor {
 
 func main() {
 	broker := flag.String("broker", "localhost:9092", "")
-	app := flag.String("app", "go-totals", "")
+	name := flag.String("app", "go-totals", "")
 	in := flag.String("in", "orders", "")
 	out := flag.String("out", "totals-go", "")
 	txn := flag.Duration("txn-timeout", 5*time.Second, "")
@@ -60,6 +60,7 @@ func main() {
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
 	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding or timers")
+	listen := flag.String("listen", "", "answer questions about totals on this host:port")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
@@ -123,13 +124,14 @@ func main() {
 		defer func() { <-stopped; log.Print("service and totals both stopped cleanly") }()
 		go func() { defer close(stopped); serve(ctx) }()
 	}
-	err := gokstreams.Run(ctx, gokstreams.Config{
-		Logf:    log.Printf,
-		Workers: *members,
+	app := gokstreams.New(gokstreams.Config{
+		Endpoint: *listen,
+		Logf:     log.Printf,
+		Workers:  *members,
 		// The chaos test gives each worker its own directory, which a
 		// replacement for a killed worker inherits.
 		StateDir: os.Getenv("STATE_DIR"),
-		Brokers:  strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
+		Brokers:  strings.Split(*broker, ","), App: *name, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
 		Process: process, Regroup: regrouped, Global: global, Tick: tick, TickEvery: 200 * time.Millisecond,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {
@@ -139,7 +141,10 @@ func main() {
 			}
 		},
 	})
-	if err != nil {
+	if *listen != "" {
+		go func() { log.Print(http.ListenAndServe(*listen, answer(app))) }()
+	}
+	if err := app.Run(ctx); err != nil {
 		log.Fatal(err)
 	}
 }

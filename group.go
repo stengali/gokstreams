@@ -34,6 +34,8 @@ type group struct {
 	err      error
 	interval time.Duration
 
+	endpointNo int32 // version of what we know about who has what
+
 	wake chan struct{} // heartbeat now
 }
 
@@ -86,6 +88,7 @@ func (g *group) heartbeat(ctx context.Context) error {
 	if g.epoch == 0 {
 		req.RebalanceTimeoutMillis = 30_000
 		req.ProcessID = &g.id
+		req.UserEndpoint = g.cfg.endpoint
 		sub := kmsg.NewStreamsGroupHeartbeatRequestTopologySubtopology()
 		sub.SubtopologyID = subtopology
 		sub.SourceTopics = slices.Sorted(slices.Values(g.cfg.Inputs))
@@ -112,6 +115,7 @@ func (g *group) heartbeat(ctx context.Context) error {
 		topo.Subtopologies = append(topo.Subtopologies, sub)
 		req.Topology = &topo
 	}
+	req.EndpointInformationEpoch = g.endpointNo
 	if g.epoch == 0 || g.tellAll {
 		req.ActiveTasks = []kmsg.TaskIDs{}
 		if len(g.owned) > 0 {
@@ -133,6 +137,10 @@ func (g *group) heartbeat(ctx context.Context) error {
 	resp := raw.(*kmsg.StreamsGroupHeartbeatResponse)
 	g.epoch, g.tellAll = resp.MemberEpoch, false
 	g.interval = time.Duration(resp.HeartbeatIntervalMillis) * time.Millisecond
+	if g.cfg.endpoint != nil && resp.EndpointInformationEpoch != g.endpointNo {
+		g.endpointNo = resp.EndpointInformationEpoch
+		g.cfg.app.heard(g.cfg, resp)
+	}
 	if resp.ActiveTasks != nil {
 		g.target = nil
 		for _, t := range resp.ActiveTasks {

@@ -14,6 +14,7 @@ import (
 	"hash/fnv"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,7 @@ var (
 	bin      = flag.String("worker", "./bin/worker", "")
 	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup, global, sessions, sliding or timers")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
+	asking   = flag.Bool("ask", false, "ask the workers for totals over HTTP all the time (only for totals)")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
 	fnvKeys  = flag.Bool("fnv-keys", false, "spread input keys as Sarama-based programs do, not as Java does")
@@ -114,8 +116,15 @@ func main() {
 	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for _, g := range groups {
+	askers := map[*crew]*asker{}
+	for i, g := range groups {
+		g.firstPort = 21000 + 100*i
 		g.start()
+		if *asking && len(g.args) == 0 {
+			a := &asker{g: g, cl: &http.Client{Timeout: 3 * time.Second}}
+			askers[g] = a
+			wg.Go(func() { a.during(stop) })
+		}
 		if !*calm {
 			wg.Go(func() { g.hurt(stop) })
 		}
@@ -151,6 +160,9 @@ func main() {
 		err := g.catchUp(adm, want.last)
 		if *jobName == "timers" {
 			time.Sleep(15 * time.Second) // the last reminders, also if a worker dies now
+		}
+		if a := askers[g]; a != nil {
+			ok = a.after(want) && ok
 		}
 		g.stopAll()
 		log.Printf("%s: kill -9 %d, froze %d, clean stops %d, died inside a commit %d; caught up: %v",
@@ -287,6 +299,7 @@ func feedUntil(end time.Time, tick <-chan time.Time) error {
 // crew is one group of worker processes.
 type crew struct {
 	app                   string
+	firstPort             int
 	args                  []string
 	mu                    sync.Mutex
 	procs                 []*exec.Cmd
@@ -296,6 +309,9 @@ type crew struct {
 	selfCrashes           atomic.Int64
 	expected              sync.Map // pid we killed ourselves
 }
+
+// port is where the worker in a slot answers.
+func (g *crew) port(slot int) int { return g.firstPort + slot }
 
 func (g *crew) out() string { return "totals-" + g.app }
 
@@ -313,6 +329,9 @@ func (g *crew) spawn(i int) {
 	must(err)
 	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
 		"-crash", fmt.Sprint(*crash), "-job", *jobName, "-pace", fmt.Sprint(*pace)}, g.args...)...)
+	if *asking {
+		c.Args = append(c.Args, "-listen", fmt.Sprintf("localhost:%d", g.port(i)))
+	}
 	if *service {
 		c.Args = append(c.Args, "-service", "-members", "2")
 	}

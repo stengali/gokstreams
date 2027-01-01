@@ -61,26 +61,38 @@ func (w *Windowed[T]) index(c *Context) (*windowIndex, error) {
 	if b := s.get([]byte(clockKey)); len(b) == 8 {
 		x.clock = int64(binary.BigEndian.Uint64(b))
 	}
-	// Jump from one start time to the next.
+	starts, err := s.windowStarts()
+	if err != nil {
+		return nil, err
+	}
+	for _, start := range starts {
+		x.open[start] = struct{}{}
+	}
+	s.index = x
+	return x, nil
+}
+
+// windowStarts jumps from one start time on disk to the next.
+func (s *store) windowStarts() ([]int64, error) {
+	var out []int64
 	p := s.prefix + string(pageKey)
-	for from := int64(0); ; {
+	for from := int64(0); ; from = out[len(out)-1] + 1 {
 		found := int64(-1)
 		err := s.d.scan(p+string(windowKey(from, nil)), p+"\xff", func(k, _ []byte) error {
-			found = int64(binary.BigEndian.Uint64(k[len(p):]))
+			found = bigEndian(k[len(p):])
 			return errFound
 		})
 		if err != nil && err != errFound {
 			return nil, err
 		}
 		if found < 0 {
-			break
+			return out, nil
 		}
-		x.open[found] = struct{}{}
-		from = found + 1
+		out = append(out, found)
 	}
-	s.index = x
-	return x, nil
 }
+
+func bigEndian(b []byte) int64 { return int64(binary.BigEndian.Uint64(b)) }
 
 var errFound = errors.New("found")
 

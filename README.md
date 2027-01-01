@@ -160,6 +160,24 @@ of shops, so that any record can be looked up in them.
 
 There are examples in [example_test.go](example_test.go).
 
+## Asking for the current state
+
+With `gokstreams.New(config)` instead of `Run`, other parts of your program can
+look at the state while it is being kept:
+
+```go
+err := app.View(key, func(v *gokstreams.View) (err error) {
+	n, err = v.Get("counts", key)
+	return err
+})
+```
+
+They see what has been committed, never anything that may still be taken back.
+Each process has part of the keys; if another one has this key, the error says at
+which address, so that your handler can pass the question on. Open windows,
+sessions and sketches can be looked at too.
+[examples/inside-service](examples/inside-service) does this over HTTP.
+
 ## How it is tested
 
 `cmd/chaos` writes input while it kills workers with `kill -9`, freezes them
@@ -225,6 +243,9 @@ Smaller runs, all with every total right:
   record, and their partner came later still. Java gives up on such a record at
   once; this library waits for the grace period first.
 
+- **Asking for totals over HTTP**, from random workers while they were killed,
+  frozen and stopped 16 times: in 5,284 answers no total ever went back, and at
+  the end all 3,000 were right.
 - **Regrouping:** two groups, 44,800 records regrouped and totalled, 30 kills,
   freezes, stops and crashes. The group without transactions failed.
 - **Global table:** 10,800 records looked up, 9 kills and so on. Same verdicts.
@@ -253,6 +274,8 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   last windows stay open.
 - A worker that takes over a partition it has no local copy of reads all of its
   state back from Kafka first. There are no standby copies.
+- While a worker is gone and until Kafka notices, nobody can tell the state of its
+  keys.
 - A global table is held in memory and read from the start each time.
 - To add or remove stores, inputs or regroupings, use a new `App` name: a running
   group does not accept a changed program yet.
