@@ -181,6 +181,8 @@ To see workers declared dead within seconds, set
 
 ## Known problems and missing parts
 
+What is planned, and what is not, is in the [roadmap](ROADMAP.md).
+
 - **Killing a lone broker can leave partitions stuck, and the library cannot fix
   that by itself.** Kafka 4.4 can forget to write the end marker of a
   transaction while it restarts
