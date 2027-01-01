@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -32,10 +33,12 @@ var (
 	rate     = flag.Int("rate", 4000, "records per second")
 	keys     = flag.Int("keys", 3000, "")
 	parts    = flag.Int("partitions", 6, "")
+	copies   = flag.Int("replication", 1, "copies of each topic")
 	eos      = flag.Int("eos", 2, "exactly-once groups")
 	unsafe   = flag.Int("unsafe", 1, "at-least-once groups, as a control: these should fail")
 	workers  = flag.Int("workers", 3, "workers per group")
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
+	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
 	calm     = flag.Bool("calm", false, "no violence")
 	patience = flag.Duration("patience", time.Minute, "how long to wait for a group to catch up")
@@ -62,7 +65,7 @@ func main() {
 		}
 		return
 	}
-	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...))
 	must(err)
 	defer cl.Close()
 	adm := kadm.NewClient(cl)
@@ -77,7 +80,7 @@ func main() {
 	for _, g := range groups {
 		topics = append(topics, g.out())
 	}
-	res, err := adm.CreateTopics(context.Background(), int32(*parts), 1, nil, topics...)
+	res, err := adm.CreateTopics(context.Background(), int32(*parts), int16(*copies), nil, topics...)
 	must(err)
 	must(res.Error())
 	must(os.MkdirAll(*logs, 0o755))
@@ -97,6 +100,11 @@ func main() {
 
 	want := recount()
 	ok := true
+	defer func() {
+		for _, g := range groups {
+			g.stopAll()
+		}
+	}()
 	for _, g := range groups {
 		err := g.catchUp(adm, want.last)
 		g.stopAll()
@@ -119,30 +127,51 @@ func main() {
 }
 
 // feed writes transactions of random numbers. One in ten is taken back
-// (aborted); a correct reader must never see those.
+// (aborted); a correct reader must never see those. If a transaction fails,
+// for instance because a broker died, the writer starts over with a new
+// client. Whether that transaction counted does not matter: the truth is
+// recounted later from what Kafka kept.
 func feed(d time.Duration) {
-	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker), kgo.TransactionalID(*in+"-feeder"),
+	tick := time.NewTicker(time.Second * batch / time.Duration(*rate))
+	defer tick.Stop()
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		if err := feedUntil(end, tick.C); err != nil {
+			log.Printf("input writer starts over: %v", err)
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
+const batch = 200
+
+func feedUntil(end time.Time, tick <-chan time.Time) error {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-feeder"),
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))
 	must(err)
 	defer cl.Close()
-	ctx := context.Background()
-	const batch = 200
-	tick := time.NewTicker(time.Second * batch / time.Duration(*rate))
-	defer tick.Stop()
-	for end := time.Now().Add(d); time.Now().Before(end); <-tick.C {
-		must(cl.BeginTransaction())
+	for ; time.Now().Before(end); <-tick {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel() // at most a few thousand small timers per run
+		if err := cl.BeginTransaction(); err != nil {
+			return err
+		}
 		commit := rand.IntN(10) > 0
+		var failed kgo.FirstErrPromise
 		for range batch {
 			v := rand.Int64N(1000)
 			if !commit {
 				v = 1_000_000_000
 			}
-			cl.Produce(ctx, &kgo.Record{Topic: *in, Key: fmt.Appendf(nil, "key-%d", rand.IntN(*keys)), Value: strconv.AppendInt(nil, v, 10)},
-				func(_ *kgo.Record, err error) { must(err) })
+			cl.Produce(ctx, &kgo.Record{Topic: *in, Key: fmt.Appendf(nil, "key-%d", rand.IntN(*keys)), Value: strconv.AppendInt(nil, v, 10)}, failed.Promise())
 		}
-		must(cl.Flush(ctx))
-		must(cl.EndTransaction(ctx, kgo.TransactionEndTry(commit)))
+		if err := failed.Err(); err != nil {
+			return err
+		}
+		if err := cl.EndTransaction(ctx, kgo.TransactionEndTry(commit)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // crew is one group of worker processes.
@@ -174,6 +203,9 @@ func (g *crew) spawn(i int) {
 	must(err)
 	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
 		"-crash", fmt.Sprint(*crash)}, g.args...)...)
+	if *service {
+		c.Args = append(c.Args, "-service", "-members", "2")
+	}
 	c.Env = append(os.Environ(), "STATE_DIR="+filepath.Join(*logs, fmt.Sprintf("state-%s-%d", g.app, i)))
 	c.Stdout, c.Stderr = f, f
 	must(c.Start())
@@ -321,7 +353,7 @@ func check(topic string, want *truth) bool {
 func read(topic string, fn func(*kgo.Record)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker), kgo.ConsumeTopics(topic), kgo.KeepControlRecords(),
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.ConsumeTopics(topic), kgo.KeepControlRecords(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()))
 	must(err)
 	defer cl.Close()

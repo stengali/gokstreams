@@ -3,12 +3,17 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +43,8 @@ func main() {
 	txn := flag.Duration("txn-timeout", 5*time.Second, "")
 	unsafe := flag.Bool("unsafe", false, "at-least-once, as a control")
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
+	members := flag.Int("members", 1, "members in this process")
+	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
 	log.SetFlags(log.Lmicroseconds)
@@ -47,9 +54,15 @@ func main() {
 	if *unsafe {
 		g = gokstreams.AtLeastOnce
 	}
+	if *service {
+		stopped := make(chan struct{})
+		defer func() { <-stopped; log.Print("service and totals both stopped cleanly") }()
+		go func() { defer close(stopped); serve(ctx) }()
+	}
 	err := gokstreams.Run(ctx, gokstreams.Config{
 		Logf:    log.Printf,
-		Brokers: []string{*broker}, App: *app, Inputs: []string{*in}, Stores: []string{"totals"}, TxnTimeout: *txn, Guarantee: g,
+		Workers: *members,
+		Brokers: strings.Split(*broker, ","), App: *app, Inputs: []string{*in}, Stores: []string{"totals"}, TxnTimeout: *txn, Guarantee: g,
 		Process: func(c *gokstreams.Context, r *kgo.Record) error {
 			v, err := strconv.ParseInt(string(r.Value), 10, 64)
 			if err != nil {
@@ -70,5 +83,39 @@ func main() {
 	})
 	if err != nil {
 		log.Fatal(err)
+	}
+}
+
+// serve stands in for a team's own HTTP service sharing the process.
+func serve(ctx context.Context) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := sha256.Sum256(make([]byte, 64<<10)) // some real work per request
+		fmt.Fprintf(w, "%x", h)
+	}))
+	defer srv.Close()
+	var took []time.Duration
+	report := time.NewTicker(5 * time.Second)
+	defer report.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-report.C:
+			slices.Sort(took)
+			if n := len(took); n > 0 {
+				log.Printf("HTTP: %d requests, median %v, slowest 1%% over %v", n, took[n/2], took[n*99/100])
+			}
+			took = took[:0]
+		case <-time.After(5 * time.Millisecond):
+			start := time.Now()
+			resp, err := http.Get(srv.URL)
+			if err != nil {
+				log.Printf("HTTP FAILED: %v", err)
+				continue
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			took = append(took, time.Since(start))
+		}
 	}
 }
