@@ -35,6 +35,14 @@ three groups matched the recount exactly. So did the same totals written with
 Java Kafka Streams ([compare/java](compare/java)), which was not being killed. A
 control group with transactions turned off failed, with 485 of 3,000 totals wrong.
 
+Smaller runs, all with every total right:
+
+- **Three brokers, killing those too:** two groups, 40,400 records, each broker
+  killed with `kill -9` and restarted once, on top of the worker kills.
+- **Inside a service:** two groups of three processes, two members each, in the
+  same process as an HTTP server, 44,000 records. No HTTP request failed.
+- **One broker, killed mid-run:** see the first known problem below.
+
     go build -o bin/ ./cmd/...
     ./bin/chaos run        # needs a Kafka 4.2+ broker on localhost:9092
 
@@ -44,12 +52,17 @@ To see workers declared dead within seconds, set
 
 ## Known problems and missing parts
 
-- **When Kafka itself is killed and restarted, recovery can hang.** Seen in
-  testing and being investigated.
+- **Killing a lone broker can leave partitions stuck, and the library cannot fix
+  that by itself.** Kafka 4.4 can forget to write the end marker of a
+  transaction while it restarts
+  ([KAFKA-20734](https://issues.apache.org/jira/browse/KAFKA-20734)), and then no
+  client can read past that point. The other partitions keep working, and the log
+  names the blocked partition and the admin command that frees it. In testing,
+  all totals were right after running those commands. It did not happen in the
+  three-broker run.
 - Time windows and joins are not written yet.
 - State lives in memory only, and a new owner reads all of it back.
-- While a member rebuilds state, its other partitions wait.
-- Not tested with several brokers, large state, or long runs.
+- Not tested with large state, long runs, or brokers on separate machines.
 
 Apache Kafka is a trademark of the Apache Software Foundation. This project is
 not affiliated with it.
