@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -39,41 +38,51 @@ type Windowed[T any] struct {
 	Late func(c *Context, r *kgo.Record, w Window)
 }
 
-// clockKey is where a store keeps its clock. Window keys are longer.
+// clockKey is where a store keeps its clock.
 const clockKey = "t"
 
-// windowIndex lists the open windows of one store by start time.
+// windowIndex is the clock of a store and the start times of its open windows.
 type windowIndex struct {
 	clock int64
-	open  map[int64]map[string]struct{}
+	open  map[int64]struct{}
 }
 
-func windowKey(key string, start int64) []byte {
-	return binary.BigEndian.AppendUint64([]byte(key), uint64(start))
+// windowKey sorts by start time, so that what is due is found together.
+func windowKey(start int64, key []byte) []byte {
+	return append(binary.BigEndian.AppendUint64(nil, uint64(start)), key...)
 }
 
-func (w *Windowed[T]) index(c *Context) *windowIndex {
+func (w *Windowed[T]) index(c *Context) (*windowIndex, error) {
 	s := c.store(w.Object.Store)
 	if x, ok := s.index.(*windowIndex); ok {
-		return x
+		return x, nil
 	}
-	x := &windowIndex{open: map[int64]map[string]struct{}{}}
-	if b := s.kv[clockKey]; len(b) == 8 {
+	x := &windowIndex{open: map[int64]struct{}{}}
+	if b := s.get([]byte(clockKey)); len(b) == 8 {
 		x.clock = int64(binary.BigEndian.Uint64(b))
 	}
-	for k := range s.objects {
-		x.add(k[:len(k)-8], int64(binary.BigEndian.Uint64([]byte(k[len(k)-8:]))))
+	// Jump from one start time to the next.
+	p := s.prefix + string(pageKey)
+	for from := int64(0); ; {
+		found := int64(-1)
+		err := s.d.scan(p+string(windowKey(from, nil)), p+"\xff", func(k, _ []byte) error {
+			found = int64(binary.BigEndian.Uint64(k[len(p):]))
+			return errFound
+		})
+		if err != nil && err != errFound {
+			return nil, err
+		}
+		if found < 0 {
+			break
+		}
+		x.open[found] = struct{}{}
+		from = found + 1
 	}
 	s.index = x
-	return x
+	return x, nil
 }
 
-func (x *windowIndex) add(key string, start int64) {
-	if x.open[start] == nil {
-		x.open[start] = map[string]struct{}{}
-	}
-	x.open[start][key] = struct{}{}
-}
+var errFound = errors.New("found")
 
 // Each calls fn with the object of every open window that r falls in, to be
 // changed in place, and then closes the windows whose time is up.
@@ -89,7 +98,10 @@ func (w *Windowed[T]) Each(c *Context, r *kgo.Record, key []byte, fn func(Window
 	if at < 0 {
 		return errors.New("record time is before 1970")
 	}
-	x := w.index(c)
+	x, err := w.index(c)
+	if err != nil {
+		return err
+	}
 	if at > x.clock {
 		x.clock = at
 		c.Put(w.Object.Store, []byte(clockKey), binary.BigEndian.AppendUint64(nil, uint64(at)))
@@ -102,11 +114,11 @@ func (w *Windowed[T]) Each(c *Context, r *kgo.Record, key []byte, fn func(Window
 			}
 			continue
 		}
-		v, err := w.Object.Get(c, windowKey(string(key), start))
+		v, err := w.Object.Get(c, windowKey(start, key))
 		if err != nil {
 			return err
 		}
-		x.add(string(key), start)
+		x.open[start] = struct{}{}
 		if err := fn(win, v); err != nil {
 			return err
 		}
@@ -123,19 +135,18 @@ func (w *Windowed[T]) close(c *Context, x *windowIndex, size, grace int64) error
 	}
 	slices.Sort(due)
 	for _, start := range due {
-		keys := make([]string, 0, len(x.open[start]))
-		for k := range x.open[start] {
-			keys = append(keys, k)
+		keys, err := c.store(w.Object.Store).objectKeys(string(windowKey(start, nil)), string(windowKey(start+1, nil)))
+		if err != nil {
+			return err
 		}
-		slices.SortFunc(keys, strings.Compare)
 		for _, k := range keys {
-			wk := windowKey(k, start)
+			wk := []byte(k)
 			if w.Closed != nil {
 				v, err := w.Object.Get(c, wk)
 				if err != nil {
 					return err
 				}
-				if err := w.Closed(c, []byte(k), window(start, size), v); err != nil {
+				if err := w.Closed(c, wk[8:], window(start, size), v); err != nil {
 					return err
 				}
 			}

@@ -5,8 +5,8 @@
 //
 //   - The broker decides which member handles which partition (KIP-1071
 //     "streams" groups, Kafka 4.2+). One partition is one task.
-//   - A task keeps its state in memory and writes every change to a compacted
-//     "changelog" topic, which is the backup copy.
+//   - A task keeps its state on local disk and writes every change to a compacted
+//     "changelog" topic. The changelog is the truth; the disk is a copy of it.
 //   - Results, changelog records and the input position are committed in ONE
 //     Kafka transaction: all of them happen, or none of them do.
 //   - On any error a member throws everything away and rejoins as a new member.
@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
@@ -59,6 +60,16 @@ type Config struct {
 	// Logf receives progress and failures. Default: nothing is logged.
 	Logf func(format string, args ...any)
 
+	// StateDir is where the state is kept on local disk. It is a copy of the
+	// changelog, used to start faster and to hold more than fits in memory, so
+	// it may be lost at any time. Processes must not share one. When empty, the
+	// state is held in memory and is read back from Kafka at every start.
+	StateDir string
+	// CacheBytes bounds the memory used to avoid disk reads, for all partitions
+	// together. Default 64 MB. The same amount again may go to decoded objects.
+	CacheBytes int64
+	cache      *pebble.Cache
+
 	// Hook, if set, is called at named points of the commit. Tests use it to
 	// crash the process there.
 	Hook func(point string)
@@ -79,18 +90,18 @@ func (c *Context) store(name string) *store {
 }
 
 // Get returns the value of key in the named store, or nil.
-func (c *Context) Get(store string, key []byte) []byte { return c.store(store).kv[string(key)] }
+func (c *Context) Get(store string, key []byte) []byte { return c.store(store).get(key) }
 
 // Put sets key in the named store; a nil value deletes it. The value must not be
 // changed afterwards.
 func (c *Context) Put(store string, key, value []byte) {
-	s := c.store(store)
-	if value == nil {
-		delete(s.kv, string(key))
-	} else {
-		s.kv[string(key)] = value
-	}
-	s.changed[string(key)] = struct{}{}
+	c.store(store).pending[string(key)] = value
+}
+
+// Range calls fn for the keys from <= key < to of the named store, in order. Changes
+// that fn makes do not affect which keys it is called for.
+func (c *Context) Range(store string, from, to []byte, fn func(key, value []byte) error) error {
+	return c.store(store).scan(from, to, fn)
 }
 
 // EmitAtCommit sends one result for key when the current transaction commits,
@@ -130,6 +141,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
+	for _, name := range cfg.Stores {
+		if name == "" || len(name) > 200 {
+			return fmt.Errorf("gokstreams: bad store name %q", name)
+		}
+	}
+	if cfg.CacheBytes == 0 {
+		cfg.CacheBytes = 64 << 20
+	}
+	cfg.cache = pebble.NewCache(cfg.CacheBytes)
+	defer cfg.cache.Unref()
 	var wg sync.WaitGroup
 	for range max(1, cfg.Workers) {
 		wg.Go(func() { runWorker(ctx, &cfg) })

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,10 +14,12 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// task is the work and the memory for one partition number.
+// task is the work and the state for one partition number.
 type task struct {
 	partition int32
+	disk      *disk
 	stores    map[string]*store
+	ids       map[string]topicID                 // of the changelogs, by store
 	late      map[lateKey]func() ([]byte, error) // results to send at commit
 	next      map[string]int64                   // next input offset to process, per topic
 
@@ -42,13 +45,14 @@ type member struct {
 	tasks map[int32]*task
 	seen  int // last assignment number acted on
 
-	more     bool // merge has records left that are ready to go
-	inTxn    bool
-	produced bool
-	since    time.Time
-	dirty    map[string]map[int32]int64
-	prodErr  atomic.Pointer[error]
-	restored chan *task
+	more      bool // merge has records left that are ready to go
+	inTxn     bool
+	produced  bool
+	since     time.Time
+	dirty     map[string]map[int32]int64
+	prodErr   atomic.Pointer[error]
+	restored  chan *task
+	preparing sync.WaitGroup
 }
 
 func runMember(ctx context.Context, cfg *Config) error {
@@ -80,6 +84,12 @@ func runMember(ctx context.Context, cfg *Config) error {
 	taskCtx, stopTasks := context.WithCancel(ctx)
 	err = m.loop(ctx, taskCtx)
 	stopTasks()
+	m.preparing.Wait()
+	for _, t := range m.tasks {
+		if t.ready {
+			t.disk.close()
+		}
+	}
 
 	// Whatever is unfinished is undone, then we say goodbye.
 	stopHB()
@@ -300,6 +310,16 @@ func (m *member) commit(ctx context.Context) error {
 		}
 	}
 	m.cfg.Hook("after-commit")
+	for _, t := range m.tasks {
+		if !t.ready {
+			continue
+		}
+		for name, s := range t.stores {
+			if err := s.committed(t.ids[name], int(m.cfg.CacheBytes)/(len(m.tasks)*len(t.stores))); err != nil {
+				return fmt.Errorf("local state: %w", err)
+			}
+		}
+	}
 	m.inTxn = false
 	m.dirty = map[string]map[int32]int64{}
 	return nil
@@ -320,6 +340,9 @@ func (m *member) saveState(t *task) error {
 		size = math.MaxInt
 	}
 	for name, s := range t.stores {
+		if t.disk.err != nil {
+			return t.disk.err // what was read may be wrong
+		}
 		if err := s.save(m.cfg.changelog(name), t.partition, size, m.produce); err != nil {
 			return err
 		}
@@ -333,6 +356,9 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 	for p, t := range m.tasks {
 		if !slices.Contains(target, p) {
 			t.cancel()
+			if t.ready {
+				t.disk.close()
+			}
 			delete(m.tasks, p)
 			for topic, paused := range t.paused {
 				if paused {
@@ -351,7 +377,7 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 			var tctx context.Context
 			tctx, t.cancel = context.WithCancel(ctx)
 			m.tasks[p] = t
-			go m.prepare(tctx, t)
+			m.preparing.Go(func() { m.prepare(tctx, t) })
 		}
 	}
 	m.g.holds(m.tasks)
@@ -368,6 +394,7 @@ func (m *member) prepare(ctx context.Context, t *task) {
 			select {
 			case m.restored <- t:
 			case <-ctx.Done():
+				t.disk.close()
 			}
 			return
 		}
@@ -389,7 +416,8 @@ func (m *member) activate() {
 		select {
 		case t := <-m.restored:
 			if m.tasks[t.partition] != t {
-				continue // given away in the meantime
+				t.disk.close() // given away in the meantime
+				continue
 			}
 			add := map[string]map[int32]kgo.Offset{}
 			for _, topic := range m.cfg.Inputs {
@@ -419,10 +447,23 @@ func (m *member) activate() {
 //     the newest state.
 //  3. Read, committed records only, until that end. Reading cannot get past an
 //     undecided transaction, so this waits for it to be settled.
+//
+// The local disk holds the state up to some changelog offset already, so only
+// the rest is read. It is written to disk while reading: a restore that is cut
+// short goes on from there the next time.
 func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+10*time.Second)
+	t.disk, err = openDisk(m.cfg, t.partition)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			t.disk.close()
+		}
+	}()
+	ask, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+10*time.Second)
 	defer cancel()
-	next, err := m.g.committed(ctx, t.partition)
+	next, err := m.g.committed(ask, t.partition)
 	if err != nil {
 		return 0, err
 	}
@@ -431,7 +472,8 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 		t.fetched[topic] = max(o, 0) // -1 means nothing saved yet
 	}
 	t.ends = map[string]int64{}
-	inputs, err := kadm.NewClient(m.cl).ListCommittedOffsets(ctx, m.cfg.Inputs...)
+	adm := kadm.NewClient(m.cl)
+	inputs, err := adm.ListCommittedOffsets(ask, m.cfg.Inputs...)
 	if err != nil {
 		return 0, err
 	}
@@ -442,12 +484,17 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 		}
 		t.ends[topic] = o.Offset
 	}
-	t.stores = map[string]*store{}
-	for _, s := range m.cfg.Stores {
-		load := &loader{newStore(), map[string]map[uint32][]byte{}}
-		t.stores[s] = load.s
-		topic := m.cfg.changelog(s)
-		ends, err := kadm.NewClient(m.cl).ListEndOffsets(ctx, topic)
+	t.stores, t.ids = map[string]*store{}, map[string]topicID{}
+	for _, name := range m.cfg.Stores {
+		topic := m.cfg.changelog(name)
+		topics, err := adm.ListTopics(ask, topic)
+		if err != nil {
+			return n, err
+		}
+		if err := topics.Error(); err != nil {
+			return n, err
+		}
+		ends, err := adm.ListEndOffsets(ask, topic)
 		if err != nil {
 			return n, err
 		}
@@ -458,44 +505,60 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 		if end.Err != nil {
 			return n, end.Err
 		}
-		if end.Offset == 0 {
-			continue
-		}
-		rc, err := kgo.NewClient(
-			kgo.SeedBrokers(m.cfg.Brokers...),
-			kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-			kgo.KeepControlRecords(), // transaction markers show how far we have read
-			kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {t.partition: kgo.NewOffset().AtStart()}}),
-		)
+		s := newStore(t.disk, name)
+		t.stores[name], t.ids[name] = s, topicID(topics[topic].ID)
+		got, err := m.readChangelog(ctx, t, s, topic, t.ids[name], end.Offset)
+		n += got
 		if err != nil {
 			return n, err
 		}
-		for at := int64(0); at < end.Offset; {
-			pctx, cancel := context.WithTimeout(ctx, time.Second)
-			fs := rc.PollFetches(pctx)
-			cancel()
-			if ctx.Err() != nil {
-				rc.Close()
-				return n, fmt.Errorf("%s stops at %d of %d; %s", topic, at, end.Offset, m.whoBlocks(topic, t.partition))
-			}
-			for _, fe := range fs.Errors() {
-				if fe.Topic != "" {
-					rc.Close()
-					return n, fe.Err
-				}
-			}
-			fs.EachRecord(func(r *kgo.Record) {
-				at = r.Offset + 1
-				if r.Attrs.IsControl() {
-					return
-				}
-				n++
-				load.add(r)
-			})
+	}
+	return n, nil
+}
+
+func (m *member) readChangelog(ctx context.Context, t *task, s *store, topic string, id topicID, end int64) (n int, err error) {
+	at, err := t.disk.upTo(s, id, end)
+	if err != nil || at >= end {
+		return 0, err
+	}
+	rc, err := kgo.NewClient(
+		kgo.SeedBrokers(m.cfg.Brokers...),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(), // transaction markers show how far we have read
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {t.partition: kgo.NewOffset().At(at)}}),
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+	for moved := time.Now(); at < end; {
+		pctx, cancel := context.WithTimeout(ctx, time.Second)
+		fs := rc.PollFetches(pctx)
+		cancel()
+		if ctx.Err() != nil {
+			return n, ctx.Err()
 		}
-		rc.Close()
-		if err := load.finish(); err != nil {
-			return n, fmt.Errorf("%s: %w", topic, err)
+		for _, fe := range fs.Errors() {
+			if fe.Topic != "" {
+				return n, fe.Err
+			}
+		}
+		var rs []*kgo.Record
+		before := at
+		fs.EachRecord(func(r *kgo.Record) {
+			at = r.Offset + 1
+			if !r.Attrs.IsControl() {
+				rs = append(rs, r)
+			}
+		})
+		if at > before {
+			n += len(rs)
+			moved = time.Now()
+			if err := t.disk.apply(s, id, rs, at); err != nil {
+				return n, err
+			}
+		} else if time.Since(moved) > m.cfg.TxnTimeout+10*time.Second {
+			return n, fmt.Errorf("%s stops at %d of %d; %s", topic, at, end, m.whoBlocks(topic, t.partition))
 		}
 	}
 	return n, nil

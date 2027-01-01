@@ -42,25 +42,28 @@ type JoinStreams struct {
 	Join func(c *Context, left, right *kgo.Record) error
 }
 
-// joinIndex lists the records that are waiting for partners.
-type joinIndex struct {
-	clock int64
-	byKey map[string][]*kgo.Record
-	// expire groups store keys by the second in which they can be dropped.
-	expire map[int64][]waiting
+// patience is how old a record may be, by the partition's clock, and still join.
+func (j *JoinStreams) patience() int64 { return (j.Within + j.Grace).Milliseconds() }
+
+// keep is how long a record waits: a partner that is only just accepted may be
+// younger than it by all of Within.
+func (j *JoinStreams) keep() int64 { return (2*j.Within + j.Grace).Milliseconds() }
+
+// Every waiting record has two entries: one to find it by key, side and time,
+// and one to find it when its time is up.
+//
+//	w, length of key, key, side, time, offset -> value
+//	e, second in which it expires, the whole other key -> 1
+func waitKey(key []byte, side byte, at, offset int64) []byte {
+	b := append(make([]byte, 0, 22+len(key)), 'w')
+	b = binary.BigEndian.AppendUint32(b, uint32(len(key)))
+	b = append(append(b, key...), side)
+	b = binary.BigEndian.AppendUint64(b, uint64(at))
+	return binary.BigEndian.AppendUint64(b, uint64(offset))
 }
 
-type waiting struct {
-	key string
-	r   *kgo.Record
-}
-
-// joinKey is unique per record: side, offset, time, and then the record's key.
-func joinKey(side byte, r *kgo.Record) []byte {
-	b := append(make([]byte, 0, 17+len(r.Key)), side)
-	b = binary.BigEndian.AppendUint64(b, uint64(r.Offset))
-	b = binary.BigEndian.AppendUint64(b, uint64(r.Timestamp.UnixMilli()))
-	return append(b, r.Key...)
+func expireKey(second int64, key []byte) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte{'e'}, uint64(second)), key...)
 }
 
 func (j *JoinStreams) side(topic string) byte {
@@ -70,41 +73,20 @@ func (j *JoinStreams) side(topic string) byte {
 	return 'R'
 }
 
-// patience is how old a record may be, by the partition's clock, and still join.
-func (j *JoinStreams) patience() int64 { return (j.Within + j.Grace).Milliseconds() }
-
-// keep is how long a record waits: a partner that is only just accepted may be
-// younger than it by all of Within.
-func (j *JoinStreams) keep() int64 { return (2*j.Within + j.Grace).Milliseconds() }
+// joinIndex is the partition's clock, and up to where expired records are gone.
+type joinIndex struct{ clock, dropped int64 }
 
 func (j *JoinStreams) index(c *Context) *joinIndex {
 	s := c.store(j.Store)
 	if x, ok := s.index.(*joinIndex); ok {
 		return x
 	}
-	x := &joinIndex{byKey: map[string][]*kgo.Record{}, expire: map[int64][]waiting{}}
-	for k, v := range s.kv {
-		if k == clockKey {
-			x.clock = int64(binary.BigEndian.Uint64(v))
-			continue
-		}
-		b := []byte(k)
-		r := &kgo.Record{Topic: j.Left, Partition: c.t.partition, Value: v, Key: b[17:],
-			Offset:    int64(binary.BigEndian.Uint64(b[1:])),
-			Timestamp: time.UnixMilli(int64(binary.BigEndian.Uint64(b[9:])))}
-		if b[0] == 'R' {
-			r.Topic = j.Right
-		}
-		x.add(k, r, j.keep())
+	x := &joinIndex{}
+	if b := s.get([]byte(clockKey)); len(b) == 8 {
+		x.clock = int64(binary.BigEndian.Uint64(b))
 	}
 	s.index = x
 	return x
-}
-
-func (x *joinIndex) add(storeKey string, r *kgo.Record, keep int64) {
-	x.byKey[string(r.Key)] = append(x.byKey[string(r.Key)], r)
-	sec := (r.Timestamp.UnixMilli()+keep)/1000 + 1
-	x.expire[sec] = append(x.expire[sec], waiting{storeKey, r})
 }
 
 // Process is the Processor of the join.
@@ -120,55 +102,52 @@ func (j *JoinStreams) Process(c *Context, r *kgo.Record) error {
 	if at > x.clock {
 		x.clock = at
 		c.Put(j.Store, []byte(clockKey), binary.BigEndian.AppendUint64(nil, uint64(at)))
-		j.drop(c, x)
+		if err := j.drop(c, x); err != nil {
+			return err
+		}
 	}
 	if at+j.patience() < x.clock {
 		return nil // too late: its partners may be gone already
 	}
-	// Partners first, so that a record never waits for itself. The ones kept
-	// longer than promised, for up to a second, are still valid partners.
-	for _, o := range x.byKey[string(r.Key)] {
-		if d := o.Timestamp.UnixMilli() - at; o.Topic == r.Topic || d > j.Within.Milliseconds() || -d > j.Within.Milliseconds() {
-			continue
-		}
-		left, right := r, o
-		if r.Topic == j.Right {
-			left, right = o, r
-		}
-		if err := j.Join(c, left, right); err != nil {
-			return err
-		}
+	mine := j.side(r.Topic)
+	other, otherTopic := byte('L'), j.Left
+	if mine == 'L' {
+		other, otherTopic = 'R', j.Right
 	}
-	k := joinKey(j.side(r.Topic), r)
-	if r.Value == nil {
-		r.Value = []byte{}
+	within := j.Within.Milliseconds()
+	err := c.Range(j.Store, waitKey(r.Key, other, max(0, at-within), 0), waitKey(r.Key, other, at+within+1, 0), func(k, v []byte) error {
+		n := len(k)
+		o := &kgo.Record{Topic: otherTopic, Partition: r.Partition, Key: r.Key, Value: v,
+			Offset:    int64(binary.BigEndian.Uint64(k[n-8:])),
+			Timestamp: time.UnixMilli(int64(binary.BigEndian.Uint64(k[n-16:])))}
+		if mine == 'L' {
+			return j.Join(c, r, o)
+		}
+		return j.Join(c, o, r)
+	})
+	if err != nil {
+		return err
 	}
-	c.Put(j.Store, k, r.Value)
-	x.add(string(k), &kgo.Record{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Timestamp: r.Timestamp, Key: r.Key, Value: r.Value}, j.keep())
+	value := r.Value
+	if value == nil {
+		value = []byte{}
+	}
+	k := waitKey(r.Key, mine, at, r.Offset)
+	c.Put(j.Store, k, value)
+	c.Put(j.Store, expireKey((at+j.keep())/1000+1, k), []byte{1})
 	return nil
 }
 
-func (j *JoinStreams) drop(c *Context, x *joinIndex) {
+func (j *JoinStreams) drop(c *Context, x *joinIndex) error {
 	now := x.clock / 1000
-	for sec, ws := range x.expire {
-		if sec > now {
-			continue
-		}
-		for _, w := range ws {
-			c.Put(j.Store, []byte(w.key), nil)
-			key := string(w.r.Key)
-			rest := x.byKey[key][:0]
-			for _, r := range x.byKey[key] {
-				if r != w.r {
-					rest = append(rest, r)
-				}
-			}
-			if len(rest) == 0 {
-				delete(x.byKey, key)
-			} else {
-				x.byKey[key] = rest
-			}
-		}
-		delete(x.expire, sec)
+	if now <= x.dropped {
+		return nil
 	}
+	err := c.Range(j.Store, expireKey(x.dropped, nil), expireKey(now+1, nil), func(k, _ []byte) error {
+		c.Put(j.Store, k, nil)
+		c.Put(j.Store, k[9:], nil)
+		return nil
+	})
+	x.dropped = now
+	return err
 }

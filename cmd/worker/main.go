@@ -102,7 +102,10 @@ func main() {
 	err := gokstreams.Run(ctx, gokstreams.Config{
 		Logf:    log.Printf,
 		Workers: *members,
-		Brokers: strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
+		// The chaos test gives each worker its own directory, which a
+		// replacement for a killed worker inherits.
+		StateDir: os.Getenv("STATE_DIR"),
+		Brokers:  strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
 		Process: process,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {
