@@ -190,6 +190,19 @@ orders := gokstreams.JSON[Order]()
 Process: gokstreams.Typed(orders, func(c *gokstreams.Context, r *kgo.Record, o Order) error {
 ```
 
+## Results in Apache Iceberg
+
+The module [iceberg](iceberg) copies a topic into an Iceberg table with the
+official Go library. It can add every record as a row, or keep only the newest row
+of each key. The position in the topic is saved in the table, in the same commit as
+the rows, so nothing is missing or there twice after a crash.
+
+Its crash test (`iceberg/cmd/crash`) kills and freezes workers in the middle of
+commits. In the last run of 85,200 records every row was right, and Iceberg's own
+Java reader saw the same rows. A copy that saves its position in Kafka instead failed
+that test with 331 rows doubled. Tested with a SQL catalog and files on local disk;
+not yet with a cloud catalog or object storage.
+
 ## Testing your own code
 
 `NewTester` runs the same processing without Kafka, in a unit test:

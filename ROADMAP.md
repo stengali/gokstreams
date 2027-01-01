@@ -22,6 +22,7 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | A test kit that runs without Kafka | Kafka Streams, Goka, Bytewax |
 | Metrics for Prometheus, tracing with OpenTelemetry | Kafka Streams, Flink, Goka |
 | Records that cannot be processed go to a topic of their own | Kafka Streams |
+| Results into Apache Iceberg tables, exactly once, as new rows or newest row per key (separate module) | Flink, RisingWave, Arroyo |
 | Runs inside a service or as a worker | Kafka Streams, Goka |
 | Fixed and overlapping windows, grace period, late records handed to you | Kafka Streams, Flink, Quix Streams |
 | Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
@@ -37,7 +38,6 @@ and an example. Nothing below that heading should be relied on. There are no dat
 
 | Feature | Seen in |
 | --- | --- |
-| Results into Apache Iceberg tables, if that can be exactly-once (separate module) | Flink, RisingWave, Arroyo |
 | Patterns of events: this, then that, within five minutes (separate package) | Flink CEP, Varpulis |
 
 ## Later
