@@ -1,0 +1,344 @@
+// chaos proves (or disproves) exactly-once by force. It writes input, runs
+// groups of workers on it, and kills, freezes and stops them at random while
+// they work. Then it compares every result with a plain recount of the input.
+//
+//	chaos run     topics, input, workers, violence, then check
+//	chaos check T compare output topic T with a recount of the input
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+var (
+	broker  = flag.String("broker", "localhost:9092", "")
+	in      = flag.String("in", "orders", "input topic")
+	seconds = flag.Int("seconds", 45, "how long to write input and hurt workers")
+	rate    = flag.Int("rate", 4000, "records per second")
+	keys    = flag.Int("keys", 3000, "")
+	parts   = flag.Int("partitions", 6, "")
+	eos     = flag.Int("eos", 2, "exactly-once groups")
+	unsafe  = flag.Int("unsafe", 1, "at-least-once groups, as a control: these should fail")
+	workers = flag.Int("workers", 3, "workers per group")
+	crash   = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
+	bin     = flag.String("worker", "./bin/worker", "")
+	logs    = flag.String("logs", "/tmp/chaos-logs", "")
+)
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	flag.Parse()
+	log.SetFlags(log.Ltime)
+	if flag.Arg(0) == "check" {
+		want := recount()
+		ok := true
+		for _, t := range flag.Args()[1:] {
+			ok = check(t, want) && ok
+		}
+		if !ok {
+			os.Exit(1)
+		}
+		return
+	}
+	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker))
+	must(err)
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+	var groups []*crew
+	for i := range *eos {
+		groups = append(groups, &crew{app: fmt.Sprintf("%s-eos-%d", *in, i)})
+	}
+	for i := range *unsafe {
+		groups = append(groups, &crew{app: fmt.Sprintf("%s-unsafe-%d", *in, i), args: []string{"-unsafe"}})
+	}
+	topics := []string{*in}
+	for _, g := range groups {
+		topics = append(topics, g.out())
+	}
+	res, err := adm.CreateTopics(context.Background(), int32(*parts), 1, nil, topics...)
+	must(err)
+	must(res.Error())
+	must(os.MkdirAll(*logs, 0o755))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, g := range groups {
+		g.start()
+		wg.Go(func() { g.hurt(stop) })
+	}
+	feed(time.Duration(*seconds) * time.Second)
+	close(stop)
+	wg.Wait()
+	log.Printf("input done, violence over; waiting for the groups to catch up")
+
+	want := recount()
+	ok := true
+	for _, g := range groups {
+		err := g.catchUp(adm, want.last)
+		g.stopAll()
+		log.Printf("%s: kill -9 %d, froze %d, clean stops %d, died inside a commit %d; caught up: %v",
+			g.app, g.kills, g.freezes, g.terms, g.selfCrashes.Load(), err == nil)
+		if err != nil {
+			log.Printf("  %v", err)
+			ok = false
+		}
+		good := check(g.out(), want)
+		if len(g.args) == 0 {
+			ok = ok && good
+		} else if good {
+			log.Printf("  NOTE: the control passed, so this run was not violent enough to prove anything")
+		}
+	}
+	if !ok {
+		os.Exit(1)
+	}
+}
+
+// feed writes transactions of random numbers. One in ten is taken back
+// (aborted); a correct reader must never see those.
+func feed(d time.Duration) {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker), kgo.TransactionalID(*in+"-feeder"),
+		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))
+	must(err)
+	defer cl.Close()
+	ctx := context.Background()
+	const batch = 200
+	tick := time.NewTicker(time.Second * batch / time.Duration(*rate))
+	defer tick.Stop()
+	for end := time.Now().Add(d); time.Now().Before(end); <-tick.C {
+		must(cl.BeginTransaction())
+		commit := rand.IntN(10) > 0
+		for range batch {
+			v := rand.Int64N(1000)
+			if !commit {
+				v = 1_000_000_000
+			}
+			cl.Produce(ctx, &kgo.Record{Topic: *in, Key: fmt.Appendf(nil, "key-%d", rand.IntN(*keys)), Value: strconv.AppendInt(nil, v, 10)},
+				func(_ *kgo.Record, err error) { must(err) })
+		}
+		must(cl.Flush(ctx))
+		must(cl.EndTransaction(ctx, kgo.TransactionEndTry(commit)))
+	}
+}
+
+// crew is one group of worker processes.
+type crew struct {
+	app                   string
+	args                  []string
+	mu                    sync.Mutex
+	procs                 []*exec.Cmd
+	done                  atomic.Bool
+	n                     int
+	kills, freezes, terms int
+	selfCrashes           atomic.Int64
+	expected              sync.Map // pid we killed ourselves
+}
+
+func (g *crew) out() string { return "totals-" + g.app }
+
+func (g *crew) start() {
+	g.procs = make([]*exec.Cmd, *workers)
+	for i := range g.procs {
+		g.spawn(i)
+	}
+}
+
+// spawn keeps slot i filled: whenever its process ends, a new one takes over.
+func (g *crew) spawn(i int) {
+	g.n++
+	f, err := os.Create(filepath.Join(*logs, fmt.Sprintf("%s-%d.log", g.app, g.n)))
+	must(err)
+	c := exec.Command(*bin, append([]string{"-broker", *broker, "-app", g.app, "-in", *in, "-out", g.out(),
+		"-crash", fmt.Sprint(*crash)}, g.args...)...)
+	c.Env = append(os.Environ(), "STATE_DIR="+filepath.Join(*logs, fmt.Sprintf("state-%s-%d", g.app, i)))
+	c.Stdout, c.Stderr = f, f
+	must(c.Start())
+	g.procs[i] = c
+	go func() {
+		c.Wait()
+		f.Close()
+		if _, ours := g.expected.Load(c.Process.Pid); !ours && !g.done.Load() {
+			g.selfCrashes.Add(1)
+		}
+		time.Sleep(time.Duration(rand.IntN(1500)) * time.Millisecond)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if !g.done.Load() {
+			g.spawn(i)
+		}
+	}()
+}
+
+func (g *crew) hurt(stop chan struct{}) {
+	var thaw sync.WaitGroup
+	defer thaw.Wait()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(time.Duration(1000+rand.IntN(4000)) * time.Millisecond):
+		}
+		g.mu.Lock()
+		p := g.procs[rand.IntN(len(g.procs))].Process
+		switch x := rand.IntN(10); {
+		case x < 5:
+			g.expected.Store(p.Pid, true)
+			p.Signal(syscall.SIGKILL)
+			g.kills++
+		case x < 8: // long enough to be declared dead and replaced, then it wakes up
+			if p.Signal(syscall.SIGSTOP) == nil {
+				g.freezes++
+				thaw.Go(func() {
+					time.Sleep(time.Duration(5000+rand.IntN(5000)) * time.Millisecond)
+					p.Signal(syscall.SIGCONT)
+				})
+			}
+		default:
+			g.expected.Store(p.Pid, true)
+			p.Signal(syscall.SIGTERM)
+			g.terms++
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *crew) catchUp(adm *kadm.Client, last map[int32]int64) error {
+	var behind int64
+	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(time.Second) {
+		os, err := adm.FetchOffsets(context.Background(), g.app)
+		if err != nil {
+			continue
+		}
+		behind = 0
+		for p, l := range last {
+			o, _ := os.Lookup(*in, p)
+			behind += max(0, l+1-o.At)
+		}
+		if behind == 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("still %d records behind after 60s", behind)
+}
+
+func (g *crew) stopAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.done.Store(true)
+	for _, c := range g.procs {
+		c.Process.Signal(syscall.SIGTERM)
+	}
+}
+
+// truth is a straight recount of the input, sharing no code with the library.
+type truth struct {
+	history map[string][]string // per key, the total after each record
+	last    map[int32]int64     // last real record per partition
+	records int
+}
+
+func recount() *truth {
+	t := &truth{history: map[string][]string{}, last: map[int32]int64{}}
+	type st struct{ n, sum, h int64 }
+	now := map[string]st{}
+	read(*in, func(r *kgo.Record) {
+		v, err := strconv.ParseInt(string(r.Value), 10, 64)
+		must(err)
+		s := now[string(r.Key)]
+		s = st{s.n + 1, s.sum + v, s.h*31 + v}
+		now[string(r.Key)] = s
+		t.history[string(r.Key)] = append(t.history[string(r.Key)], fmt.Sprintf("%d,%d,%d", s.n, s.sum, s.h))
+		t.last[r.Partition] = r.Offset
+		t.records++
+	})
+	return t
+}
+
+// check demands that the output holds, for every key, exactly the expected
+// list of totals: nothing missing, nothing twice, nothing out of order.
+func check(topic string, want *truth) bool {
+	got := map[string][]string{}
+	n := 0
+	read(topic, func(r *kgo.Record) { n++; got[string(r.Key)] = append(got[string(r.Key)], string(r.Value)) })
+	badFinal, badHistory, example := 0, 0, ""
+	for k, w := range want.history {
+		g := got[k]
+		if len(g) == 0 || g[len(g)-1] != w[len(w)-1] {
+			badFinal++
+			if example == "" && len(g) > 0 {
+				example = fmt.Sprintf("%s should be %s, got %s", k, w[len(w)-1], g[len(g)-1])
+			}
+		}
+		same := len(g) == len(w)
+		for i := 0; same && i < len(w); i++ {
+			same = g[i] == w[i]
+		}
+		if !same {
+			badHistory++
+		}
+	}
+	extra := 0
+	for k := range got {
+		if want.history[k] == nil {
+			extra++
+		}
+	}
+	ok := badFinal+badHistory+extra == 0
+	verdict := "PASS"
+	if !ok {
+		verdict = "FAIL"
+	}
+	log.Printf("%s %s: %d input records, %d results, %d keys; wrong final totals %d, wrong histories %d, unknown keys %d. %s",
+		verdict, topic, want.records, n, len(want.history), badFinal, badHistory, extra, example)
+	return ok
+}
+
+// read passes every committed record of a topic to fn.
+func read(topic string, fn func(*kgo.Record)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(*broker), kgo.ConsumeTopics(topic), kgo.KeepControlRecords(),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()))
+	must(err)
+	defer cl.Close()
+	ends, err := kadm.NewClient(cl).ListEndOffsets(ctx, topic)
+	must(err)
+	left := map[int32]int64{}
+	ends.Each(func(o kadm.ListedOffset) {
+		if o.Offset > 0 {
+			left[o.Partition] = o.Offset
+		}
+	})
+	for len(left) > 0 {
+		fs := cl.PollFetches(ctx)
+		must(fs.Err())
+		fs.EachRecord(func(r *kgo.Record) {
+			if !r.Attrs.IsControl() {
+				fn(r)
+			}
+			if r.Offset+1 >= left[r.Partition] {
+				delete(left, r.Partition)
+			}
+		})
+	}
+}
