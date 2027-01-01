@@ -21,14 +21,14 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | A window's final value exactly once | Kafka Streams (`suppress`), Flink |
 | Joins of two streams: inner, left, outer | Kafka Streams, Flink |
 | Join of a stream with a table: inner, left | Kafka Streams, Goka |
+| Regroup by another key within one program | Kafka Streams, Goka, Quix Streams |
+| Global tables: a small table, whole on every worker | Kafka Streams |
 | Distinct counts, frequent items, quantiles as saved sketches | Flink and Kafka Streams through add-ons |
 
 ## Next, in this order
 
 | Feature | Seen in |
 | --- | --- |
-| Regroup by another key within one program | Kafka Streams, Goka, Quix Streams |
-| Global tables: a small table, whole on every worker | Kafka Streams |
 | Session windows, and windows that slide with each record | Kafka Streams, Flink, Quix Streams |
 | Timers: call me at this time, by record time or by the clock on the wall | Kafka Streams, Flink |
 | Read current state from outside, such as from an HTTP handler | Kafka Streams, Goka |
@@ -51,6 +51,7 @@ and an example. Nothing below that heading should be relied on. There are no dat
 | Topics chosen by a name pattern | Rarely needed |
 | Changing the number of partitions of a running program | Kafka Streams cannot either |
 | Moving state between program versions (Flink's savepoints) | Large; the changelog covers restarts |
+| Changing the stores or steps of a running program without a new name | Kafka 4.4 refuses it for this kind of group |
 | State kept in object storage, to start new workers quickly | Large |
 
 ## Not planned

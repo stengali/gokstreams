@@ -132,6 +132,25 @@ come any more: left and outer joins.
 `JoinTable` looks each record up in a table kept by another topic. Inputs are
 read in order of record time as far as they are already written.
 
+## Regrouping, and tables that every worker has
+
+State is kept per key of the input. To total by something else, `Regroup` sends
+each record on under a new key, and the records of one new key meet in one place:
+
+```go
+Process: func(c *gokstreams.Context, r *kgo.Record) error {
+	c.Regroup("by-page", pageOf(r), r.Value)
+	return nil
+},
+Regroup: map[string]gokstreams.Processor{"by-page": countPage},
+```
+
+They travel through a Kafka topic that the library creates and empties. `Global`
+names small topics that every process holds in memory as a whole, such as a list
+of shops, so that any record can be looked up in them.
+
+There are examples in [example_test.go](example_test.go).
+
 ## How it is tested
 
 `cmd/chaos` writes input while it kills workers with `kill -9`, freezes them
@@ -144,6 +163,24 @@ of three workers, 160,400 records, 69 kills, freezes, stops and crashes. All
 three groups matched the recount exactly. So did the same totals written with
 Java Kafka Streams ([compare/java](compare/java)), which was not being killed. A
 control group with transactions turned off failed, with 485 of 3,000 totals wrong.
+
+**A longer run with more data:** ten minutes, 7 million records, 1.9 million
+keys, three brokers, two groups of three workers that were killed, frozen,
+stopped and crashed 249 and 264 times. Every total of the exactly-once group was
+right. In the group without transactions, 55,949 were wrong.
+
+Speed and memory, on one machine with 4 cores that also ran the three brokers,
+with 3 million keys, every result and state change copied to all brokers:
+
+| | |
+| --- | --- |
+| Three workers together | about 110,000 records a second, steady for a minute |
+| Memory per worker, 2 of 6 partitions each | up to about 190 MB |
+| One worker starts with all 6 partitions, local state there | ready in 0.3 seconds |
+| The same with an empty disk, reading 7.8 million changes back | ready in 5 seconds |
+
+To that comes the time until Kafka notices that a worker died: 6 seconds with the
+settings below, 45 seconds by default.
 
 Smaller runs, all with every total right:
 
@@ -170,6 +207,9 @@ Smaller runs, all with every total right:
   record, and their partner came later still. Java gives up on such a record at
   once; this library waits for the grace period first.
 
+- **Regrouping:** two groups, 44,800 records regrouped and totalled, 30 kills,
+  freezes, stops and crashes. The group without transactions failed.
+- **Global table:** 10,800 records looked up, 9 kills and so on. Same verdicts.
 - **One broker, killed mid-run:** see the first known problem below.
 
     go build -o bin/ ./cmd/...
@@ -196,7 +236,11 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   last windows stay open.
 - A worker that takes over a partition it has no local copy of reads all of its
   state back from Kafka first. There are no standby copies.
-- Not tested with large state, long runs, or brokers on separate machines.
+- A global table is held in memory and read from the start each time.
+- To add or remove stores, inputs or regroupings, use a new `App` name: a running
+  group does not accept a changed program yet.
+- Not tested with state of many gigabytes, for days, or with brokers on separate
+  machines.
 
 Apache Kafka is a trademark of the Apache Software Foundation. This project is
 not affiliated with it.

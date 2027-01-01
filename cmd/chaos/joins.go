@@ -75,10 +75,15 @@ func checkTable(topic string) bool {
 
 // compare demands each wanted result exactly once and nothing else.
 func compare(topic, what string, want map[string]string) bool {
+	return compareAs(topic, what, want, func(r *kgo.Record) string { return string(r.Key) })
+}
+
+// compareAs is compare where the name of a result is not simply its key.
+func compareAs(topic, what string, want map[string]string, name func(*kgo.Record) string) bool {
 	got := map[string]int{}
 	wrong, twice, unknown, missing := 0, 0, 0, 0
 	read(topic, func(r *kgo.Record) {
-		k := string(r.Key)
+		k := name(r)
 		got[k]++
 		switch w, ok := want[k]; {
 		case !ok:

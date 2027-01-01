@@ -59,7 +59,7 @@ func main() {
 	crash := flag.Float64("crash", 0, "chance of dying at each step of a commit")
 	members := flag.Int("members", 1, "members in this process")
 	service := flag.Bool("service", false, "also be a busy HTTP service, and log how fast it answers")
-	job := flag.String("job", "totals", "totals, sketches, windows, join, outer or table")
+	job := flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup or global")
 	pace := flag.Duration("pace", 0, "sleep this long after every 100 records (one member only)")
 	flag.Parse()
 	log.SetPrefix(fmt.Sprintf("[%d] ", os.Getpid()))
@@ -87,6 +87,15 @@ func main() {
 		inputs = append(inputs, *in+"-right")
 		process, stores = joinTable(*in, inputs[1], *out), []string{"table"}
 	}
+	var regrouped map[string]gokstreams.Processor
+	var global []string
+	switch *job {
+	case "regroup":
+		process, regrouped = regroup(*out)
+	case "global":
+		global = []string{*in + "-table"}
+		process, stores = lookUp(global[0], *out), nil
+	}
 	work := process
 	process = func(c *gokstreams.Context, r *kgo.Record) error {
 		processed.Add(1)
@@ -113,7 +122,7 @@ func main() {
 		// replacement for a killed worker inherits.
 		StateDir: os.Getenv("STATE_DIR"),
 		Brokers:  strings.Split(*broker, ","), App: *app, Inputs: inputs, Stores: stores, TxnTimeout: *txn, Guarantee: g,
-		Process: process,
+		Process: process, Regroup: regrouped, Global: global,
 		Hook: func(p string) {
 			if *crash > 0 && rand.Float64() < *crash {
 				log.Printf("CRASH %s", p)

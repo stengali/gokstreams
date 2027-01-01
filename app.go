@@ -18,6 +18,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,6 +51,19 @@ type Config struct {
 	Process   Processor
 	Guarantee Guarantee
 
+	// Regroup names the places that Context.Regroup can send records to, and
+	// who handles them there. Use it when a total is not per key of the input:
+	// all records of one new key come together in one partition, and so in one
+	// state. They travel through a Kafka topic that the library creates and
+	// empties, in the same transactions as everything else.
+	Regroup map[string]Processor
+	// Global lists small topics, such as a currency table, of which every
+	// process holds all the latest values in memory. See Context.Global.
+	Global []string
+
+	inputs []string // Inputs and the topics of Regroup
+	global *globals
+
 	CommitEvery time.Duration // default 100ms
 	TxnTimeout  time.Duration // default 10s; the longest a dead member can block its successor
 
@@ -79,6 +94,7 @@ type Config struct {
 type Context struct {
 	t *task
 	m *member
+	r *kgo.Record // being processed
 }
 
 func (c *Context) store(name string) *store {
@@ -111,9 +127,40 @@ func (c *Context) EmitAtCommit(topic string, key []byte, value func() ([]byte, e
 	c.t.late[lateKey{topic, string(key)}] = value
 }
 
-// Emit sends a result to an output topic, partitioned by key as Java does.
+// Emit sends a result to an output topic, partitioned by key as Java does. It
+// carries the time of the record being processed.
 func (c *Context) Emit(topic string, key, value []byte) {
-	c.m.produce(&kgo.Record{Topic: topic, Partition: byKey, Key: key, Value: value})
+	c.EmitRecord(&kgo.Record{Topic: topic, Timestamp: c.r.Timestamp, Key: key, Value: value})
+}
+
+// EmitRecord is Emit for a record with headers or a time of its own. Its
+// Partition is ignored.
+func (c *Context) EmitRecord(r *kgo.Record) {
+	r.Partition = byKey
+	c.m.produce(r)
+}
+
+// Regroup hands a record with a new key to the Processor that Config.Regroup has
+// under this name, on whichever worker looks after that key. It gets there
+// after the current transaction has committed, exactly once, with the time of
+// the record being processed.
+func (c *Context) Regroup(name string, key, value []byte) {
+	if c.m.cfg.Regroup[name] == nil {
+		panic("gokstreams: " + name + " is not in Config.Regroup")
+	}
+	c.Emit(RegroupTopic(c.m.cfg.App, name), key, value)
+}
+
+// RegroupTopic is the topic behind a name in Config.Regroup. A join of regrouped
+// records needs it, as the topic to join.
+func RegroupTopic(app, name string) string { return app + "-" + name + "-regroup" }
+
+// Global returns the latest value of key in a topic of Config.Global, or nil.
+// Changes arrive there on their own, a moment after they are written: unlike
+// with JoinTable, two workers may for a moment see different values, and a
+// record that is processed again after a crash may meet a newer one.
+func (c *Context) Global(topic string, key []byte) []byte {
+	return c.m.cfg.global.get(topic, string(key))
 }
 
 func (c *Config) changelog(store string) string { return c.App + "-" + store + "-changelog" }
@@ -144,6 +191,25 @@ func Run(ctx context.Context, cfg Config) error {
 	for _, name := range cfg.Stores {
 		if name == "" || len(name) > 200 {
 			return fmt.Errorf("gokstreams: bad store name %q", name)
+		}
+	}
+	cfg.inputs = slices.Clone(cfg.Inputs)
+	for _, name := range slices.Sorted(maps.Keys(cfg.Regroup)) {
+		if name == "" || len(name) > 200 || cfg.Regroup[name] == nil {
+			return fmt.Errorf("gokstreams: bad Regroup entry %q", name)
+		}
+		cfg.inputs = append(cfg.inputs, RegroupTopic(cfg.App, name))
+	}
+	if len(cfg.Global) > 0 {
+		cfg.global = newGlobals(cfg.Global)
+		loading := make(chan struct{})
+		loadCtx, stop := context.WithCancel(ctx)
+		defer func() { stop(); <-loading }()
+		go func() { defer close(loading); cfg.global.run(loadCtx, &cfg) }()
+		select {
+		case <-cfg.global.complete:
+		case <-ctx.Done():
+			return nil
 		}
 	}
 	if cfg.CacheBytes == 0 {

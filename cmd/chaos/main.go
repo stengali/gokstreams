@@ -10,6 +10,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"github.com/stengali/gokstreams"
 	"hash/fnv"
 	"log"
 	"math/rand/v2"
@@ -41,7 +42,7 @@ var (
 	crash    = flag.Float64("crash", 0.004, "chance of a worker dying at each step of a commit")
 	service  = flag.Bool("service", false, "run the workers inside an HTTP service, two members each")
 	bin      = flag.String("worker", "./bin/worker", "")
-	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer or table")
+	jobName  = flag.String("job", "totals", "totals, sketches, windows, join, outer, table, regroup or global")
 	prefill  = flag.Bool("prefill", false, "write all input first, then start the workers")
 	pace     = flag.Duration("pace", 0, "slow each worker down by this much per 100 records")
 	only     = flag.String("only", "", "only kill, freeze or stop, instead of a mix")
@@ -92,6 +93,9 @@ func main() {
 	if twoInputs() {
 		topics = append(topics, *in+"-right")
 	}
+	if *jobName == "global" {
+		topics = append(topics, *in+"-table")
+	}
 	for _, g := range groups {
 		topics = append(topics, g.out())
 	}
@@ -99,6 +103,9 @@ func main() {
 	must(err)
 	must(res.Error())
 	must(os.MkdirAll(*logs, 0o755))
+	if *jobName == "global" {
+		fillGlobal()
+	}
 
 	d := time.Duration(*seconds) * time.Second
 	if *prefill {
@@ -169,6 +176,10 @@ func checkJob(topic string, want *truth) bool {
 		return checkSketches(topic)
 	case "join", "outer":
 		return checkJoin(topic)
+	case "regroup":
+		return checkRegroup(topic)
+	case "global":
+		return checkGlobal(topic)
 	case "table":
 		return checkTable(topic)
 	case "windows":
@@ -362,6 +373,15 @@ func (g *crew) catchUp(adm *kadm.Client, last map[string]map[int32]int64) error 
 		behind = 0
 		for topic, ps := range last {
 			for p, l := range ps {
+				o, _ := os.Lookup(topic, p)
+				behind += max(0, l+1-o.At)
+			}
+		}
+		if *jobName == "regroup" && behind == 0 {
+			// The first step is done. Now what it sent on.
+			topic, last := gokstreams.RegroupTopic(g.app, "by-value"), map[int32]int64{}
+			read(topic, func(r *kgo.Record) { last[r.Partition] = r.Offset })
+			for p, l := range last {
 				o, _ := os.Lookup(topic, p)
 				behind += max(0, l+1-o.At)
 			}

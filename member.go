@@ -39,12 +39,14 @@ type lateKey struct{ topic, key string }
 
 // member is one life of one worker. It is never reused after an error.
 type member struct {
-	cfg   *Config
-	cl    *kgo.Client
-	g     *group
-	txnID string
-	tasks map[int32]*task
-	seen  int // last assignment number acted on
+	cfg     *Config
+	cl      *kgo.Client
+	g       *group
+	txnID   string
+	tasks   map[int32]*task
+	regroup map[string]Processor // by topic
+	emptied time.Time            // when regroup topics were last emptied
+	seen    int                  // last assignment number acted on
 
 	more      bool // merge has records left that are ready to go
 	inTxn     bool
@@ -58,6 +60,10 @@ type member struct {
 
 func runMember(ctx context.Context, cfg *Config) error {
 	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, restored: make(chan *task)}
+	m.regroup, m.emptied = map[string]Processor{}, time.Now()
+	for name, p := range cfg.Regroup {
+		m.regroup[RegroupTopic(cfg.App, name)] = p
+	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.MaxVersions(versions()),
@@ -154,7 +160,7 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 }
 
 func (m *member) take(fs kgo.Fetches) error {
-	several := len(m.cfg.Inputs) > 1
+	several := len(m.cfg.inputs) > 1
 	var err error
 	fs.EachPartition(func(p kgo.FetchTopicPartition) {
 		t := m.tasks[p.Partition]
@@ -208,7 +214,7 @@ func (m *member) merge(t *task) error {
 			break
 		}
 		pick := ""
-		for _, topic := range m.cfg.Inputs { // on equal times the first input wins
+		for _, topic := range m.cfg.inputs { // on equal times the first input wins
 			q := t.queues[topic]
 			if len(q) == 0 {
 				if t.fetched[topic] < t.ends[topic] && time.Since(t.arrived) < waitForInput {
@@ -254,7 +260,13 @@ func (m *member) process(t *task, r *kgo.Record) error {
 		}
 		m.inTxn, m.produced, m.since = true, false, time.Now()
 	}
-	if err := m.cfg.Process(&Context{t, m}, r); err != nil {
+	fn := m.cfg.Process
+	if len(m.cfg.Regroup) > 0 {
+		if p := m.regroup[r.Topic]; p != nil {
+			fn = p
+		}
+	}
+	if err := fn(&Context{t, m, r}, r); err != nil {
 		return fmt.Errorf("process %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
 	}
 	t.next[r.Topic] = r.Offset + 1
@@ -321,9 +333,41 @@ func (m *member) commit(ctx context.Context) error {
 			}
 		}
 	}
+	m.emptyRegroup()
 	m.inTxn = false
 	m.dirty = map[string]map[int32]int64{}
 	return nil
+}
+
+const emptyEvery = 30 * time.Second
+
+// emptyRegroup now and then deletes what has been processed from the regroup
+// topics. Nobody reads that again: the saved position is past it. Failing to
+// delete costs only space, so it is tried again later.
+func (m *member) emptyRegroup() {
+	if len(m.regroup) == 0 || time.Since(m.emptied) < emptyEvery {
+		return
+	}
+	m.emptied = time.Now()
+	done := kadm.Offsets{}
+	for p, t := range m.tasks {
+		for topic := range m.regroup {
+			if t.ready && t.next[topic] > 0 {
+				done.AddOffset(topic, p, t.next[topic], -1)
+			}
+		}
+	}
+	m.preparing.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rs, err := kadm.NewClient(m.cl).DeleteRecords(ctx, done)
+		if err == nil {
+			err = rs.Error()
+		}
+		if err != nil {
+			m.cfg.Logf("could not empty the regroup topics, trying again later: %v", err)
+		}
+	})
 }
 
 func (m *member) saveState(t *task) error {
@@ -366,7 +410,7 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 					m.cl.ResumeFetchPartitions(map[string][]int32{topic: {p}})
 				}
 			}
-			for _, topic := range m.cfg.Inputs {
+			for _, topic := range m.cfg.inputs {
 				drop[topic] = append(drop[topic], p)
 			}
 		}
@@ -421,7 +465,7 @@ func (m *member) activate() {
 				continue
 			}
 			add := map[string]map[int32]kgo.Offset{}
-			for _, topic := range m.cfg.Inputs {
+			for _, topic := range m.cfg.inputs {
 				o := kgo.NewOffset().AtStart()
 				if t.next[topic] > 0 {
 					o = kgo.NewOffset().At(t.next[topic])
@@ -474,11 +518,11 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 	}
 	t.ends = map[string]int64{}
 	adm := kadm.NewClient(m.cl)
-	inputs, err := adm.ListCommittedOffsets(ask, m.cfg.Inputs...)
+	inputs, err := adm.ListCommittedOffsets(ask, m.cfg.inputs...)
 	if err != nil {
 		return 0, err
 	}
-	for _, topic := range m.cfg.Inputs {
+	for _, topic := range m.cfg.inputs {
 		o, _ := inputs.Lookup(topic, t.partition)
 		if o.Err != nil {
 			return 0, o.Err

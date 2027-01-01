@@ -97,6 +97,17 @@ func (g *group) heartbeat(ctx context.Context) error {
 			ti.Configs = append(ti.Configs, c)
 			sub.StateChangelogTopics = append(sub.StateChangelogTopics, ti)
 		}
+		for _, name := range slices.Sorted(maps.Keys(g.cfg.Regroup)) {
+			ti := kmsg.NewTopicInfo() // created with as many partitions as the inputs
+			ti.Topic = RegroupTopic(g.cfg.App, name)
+			for _, kv := range [][2]string{{"cleanup.policy", "delete"}, {"retention.ms", "-1"}, {"retention.bytes", "-1"}} {
+				c := kmsg.NewTopicInfoConfig()
+				c.Key, c.Value = kv[0], kv[1]
+				ti.Configs = append(ti.Configs, c)
+			}
+			sub.RepartitionSourceTopics = append(sub.RepartitionSourceTopics, ti)
+			sub.RepartitionSinkTopics = append(sub.RepartitionSinkTopics, ti.Topic)
+		}
 		topo := kmsg.NewStreamsGroupHeartbeatRequestTopology()
 		topo.Subtopologies = append(topo.Subtopologies, sub)
 		req.Topology = &topo
@@ -191,7 +202,7 @@ func (g *group) committed(ctx context.Context, partition int32) (map[string]int6
 		req.RequireStable = true
 		rg := kmsg.NewOffsetFetchRequestGroup()
 		rg.Group = g.cfg.App
-		for _, t := range g.cfg.Inputs {
+		for _, t := range g.cfg.inputs {
 			rt := kmsg.NewOffsetFetchRequestGroupTopic()
 			rt.Topic, rt.Partitions = t, []int32{partition}
 			rg.Topics = append(rg.Topics, rt)
@@ -216,7 +227,7 @@ func (g *group) committed(ctx context.Context, partition int32) (map[string]int6
 				}
 			}
 		}
-		if err == nil && len(out) == len(g.cfg.Inputs) {
+		if err == nil && len(out) == len(g.cfg.inputs) {
 			return out, nil
 		}
 		if err == nil {
