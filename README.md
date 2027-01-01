@@ -49,7 +49,7 @@ func process(c *gokstreams.Context, r *kgo.Record) error {
 ```
 
 State is written once per commit, in 512-byte pages, and only pages that changed.
-One 64 KB Count-Min sketch fed 130 records a second wrote about 30 KB a second
+One 64 KB Count-Min sketch fed about 440 records a second wrote about 30 KB a second
 this way.
 
 ## How it is tested
