@@ -3,6 +3,7 @@ package gokstreams
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -19,6 +20,13 @@ type task struct {
 	late      map[lateKey]func() ([]byte, error) // results to send at commit
 	next      map[string]int64                   // next input offset to process, per topic
 
+	// Only with several inputs: records wait here to be taken in time order.
+	queues  map[string][]*kgo.Record
+	fetched map[string]int64 // next offset to arrive
+	ends    map[string]int64 // where the input is known to reach
+	paused  map[string]bool
+	arrived time.Time
+
 	ready  bool // state is rebuilt, records may be processed
 	cancel context.CancelFunc
 }
@@ -34,6 +42,7 @@ type member struct {
 	tasks map[int32]*task
 	seen  int // last assignment number acted on
 
+	more     bool // merge has records left that are ready to go
 	inTxn    bool
 	produced bool
 	since    time.Time
@@ -48,6 +57,7 @@ func runMember(ctx context.Context, cfg *Config) error {
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.MaxVersions(versions()),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.KeepControlRecords(), // they tell how far an input has been read
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{}),
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()), // a lost position is an error, never a silent skip
 		kgo.RecordPartitioner(newPartitioner()),
@@ -100,7 +110,11 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 		}
 		m.activate()
 
-		pctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		wait := 50 * time.Millisecond
+		if m.more {
+			wait = time.Millisecond // records are waiting already
+		}
+		pctx, cancel := context.WithTimeout(ctx, wait)
 		fs := m.cl.PollRecords(pctx, 5000)
 		cancel()
 		if ctx.Err() != nil { // asked to stop: finish what we have
@@ -117,10 +131,8 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 			}
 			return fmt.Errorf("fetch %s/%d: %w", fe.Topic, fe.Partition, fe.Err)
 		}
-		for it := fs.RecordIter(); !it.Done(); {
-			if err := m.process(it.Next()); err != nil {
-				return err
-			}
+		if err := m.take(fs); err != nil {
+			return err
 		}
 		if m.inTxn && time.Since(m.since) >= m.cfg.CommitEvery {
 			if err := m.commit(ctx); err != nil {
@@ -130,11 +142,99 @@ func (m *member) loop(ctx, taskCtx context.Context) error {
 	}
 }
 
-func (m *member) process(r *kgo.Record) error {
-	t := m.tasks[r.Partition]
-	if t == nil || !t.ready || r.Offset < t.next[r.Topic] {
-		return nil // left over from a partition we gave away
+func (m *member) take(fs kgo.Fetches) error {
+	several := len(m.cfg.Inputs) > 1
+	var err error
+	fs.EachPartition(func(p kgo.FetchTopicPartition) {
+		t := m.tasks[p.Partition]
+		if t == nil || !t.ready {
+			return // left over from a partition we gave away
+		}
+		for _, r := range p.Records {
+			if err != nil || r.Offset < t.next[r.Topic] || r.Offset < t.fetched[r.Topic] {
+				continue
+			}
+			t.fetched[r.Topic] = r.Offset + 1
+			switch {
+			case r.Attrs.IsControl(): // the end of a transaction, not data
+			case several:
+				t.queues[r.Topic] = append(t.queues[r.Topic], r)
+			default:
+				err = m.process(t, r)
+			}
+		}
+		t.ends[p.Topic] = max(t.ends[p.Topic], p.LastStableOffset)
+		t.arrived = time.Now()
+	})
+	if err != nil || !several {
+		return err
 	}
+	m.more = false
+	for _, t := range m.tasks {
+		if t.ready {
+			if err := m.merge(t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+const (
+	queueFull = 5000
+	// waitForInput bounds how long a silent input can hold up the others.
+	waitForInput = 5 * time.Second
+)
+
+// merge processes waiting records of several inputs, oldest record time first.
+// While an input is known to have more records on the way, the others wait for
+// it. An input that we have read to its end is not waited for, so records that
+// are written later can still come out of order.
+func (m *member) merge(t *task) error {
+	for start := time.Now(); ; {
+		if time.Since(start) >= m.cfg.CommitEvery {
+			m.more = true // let others, and the commit, have a turn
+			break
+		}
+		pick := ""
+		for _, topic := range m.cfg.Inputs { // on equal times the first input wins
+			q := t.queues[topic]
+			if len(q) == 0 {
+				if t.fetched[topic] < t.ends[topic] && time.Since(t.arrived) < waitForInput {
+					pick = ""
+					break
+				}
+				continue
+			}
+			if pick == "" || q[0].Timestamp.Before(t.queues[pick][0].Timestamp) {
+				pick = topic
+			}
+		}
+		if pick == "" {
+			break
+		}
+		r := t.queues[pick][0]
+		t.queues[pick][0] = nil
+		t.queues[pick] = t.queues[pick][1:]
+		if err := m.process(t, r); err != nil {
+			return err
+		}
+	}
+	for topic, q := range t.queues {
+		if full := len(q) >= queueFull; full != t.paused[topic] && (full || len(q) < queueFull/2) {
+			t.paused[topic] = full
+			tp := map[string][]int32{topic: {t.partition}}
+			if full {
+				m.cl.PauseFetchPartitions(tp)
+			} else {
+				m.cl.ResumeFetchPartitions(tp)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *member) process(t *task, r *kgo.Record) error {
 	if !m.inTxn {
 		if m.cfg.Guarantee == ExactlyOnce {
 			if err := m.cl.BeginTransaction(); err != nil {
@@ -234,6 +334,11 @@ func (m *member) reassign(ctx context.Context, target []int32) {
 		if !slices.Contains(target, p) {
 			t.cancel()
 			delete(m.tasks, p)
+			for topic, paused := range t.paused {
+				if paused {
+					m.cl.ResumeFetchPartitions(map[string][]int32{topic: {p}})
+				}
+			}
 			for _, topic := range m.cfg.Inputs {
 				drop[topic] = append(drop[topic], p)
 			}
@@ -294,7 +399,8 @@ func (m *member) activate() {
 				}
 				add[topic] = map[int32]kgo.Offset{t.partition: o}
 			}
-			t.ready = true
+			t.ready, t.arrived = true, time.Now()
+			t.queues, t.paused = map[string][]*kgo.Record{}, map[string]bool{}
 			m.cl.AddConsumePartitions(add)
 		default:
 			return
@@ -320,7 +426,22 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 	if err != nil {
 		return 0, err
 	}
-	t.next = next
+	t.next, t.fetched = next, maps.Clone(next)
+	for topic, o := range next {
+		t.fetched[topic] = max(o, 0) // -1 means nothing saved yet
+	}
+	t.ends = map[string]int64{}
+	inputs, err := kadm.NewClient(m.cl).ListCommittedOffsets(ctx, m.cfg.Inputs...)
+	if err != nil {
+		return 0, err
+	}
+	for _, topic := range m.cfg.Inputs {
+		o, _ := inputs.Lookup(topic, t.partition)
+		if o.Err != nil {
+			return 0, o.Err
+		}
+		t.ends[topic] = o.Offset
+	}
 	t.stores = map[string]*store{}
 	for _, s := range m.cfg.Stores {
 		load := &loader{newStore(), map[string]map[uint32][]byte{}}

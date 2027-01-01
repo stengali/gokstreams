@@ -15,6 +15,7 @@ type store struct {
 	kv      map[string][]byte
 	changed map[string]struct{}
 	objects map[string]*object
+	index   any // what windows and joins derive from the state, built on first use
 }
 
 // object is a value kept decoded between records, such as a sketch.
