@@ -43,6 +43,7 @@ var (
 	crash    = flag.Float64("crash", 0.0005, "chance of a worker dying at each step of a commit")
 	worker   = flag.String("worker", "worker", "the program of cmd/worker")
 	kafka    = flag.String("kafka", "", "command that runs the broker in the foreground")
+	back     = flag.Duration("back", 15*time.Second, "how long the broker stays away after it ended; see KAFKA-21349 in the README")
 	data     = flag.String("data", "", "directory of the broker, to report its size")
 	peers    = flag.String("peers", "", "addresses of the other Kafka machines, to cut them off")
 	reboot   = flag.String("reboot", "", "command that restarts this machine at once; without it, soak just ends, for where that ends a container")

@@ -378,6 +378,15 @@ What is planned, and what is not, is in the [roadmap](ROADMAP.md).
   names the blocked partition and the admin command that frees it. In testing,
   all totals were right after running those commands. It did not happen in the
   three-broker run.
+- **A broker that crashes and is back within seconds can make Kafka break its
+  promise.** It can then commit one part of a transaction and abort the rest
+  ([KAFKA-21349](https://issues.apache.org/jira/browse/KAFKA-21349)). The fix is
+  not in 4.4; it is in the code of what will be 4.5. We met it once in a 30-minute
+  run on three brokers: the state of one partition was kept, its input position
+  and results were not, so the same input was counted twice. Clients cannot
+  prevent this. Until you run a Kafka with the fix, let a broker that crashed stay
+  away for 15 seconds, so that the others take over first. With systemd that is
+  `RestartSec=15`. A normal restart does not have this problem.
 - Windows close when newer records arrive. In a partition that goes quiet, the
   last windows stay open.
 - Without standby copies, a worker that takes over a partition it has no local copy

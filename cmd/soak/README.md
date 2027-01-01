@@ -32,6 +32,13 @@ The checker saves itself, and goes on from there if it is stopped.
 `report.txt` has the verdict so far, what broke and how often, how long it took
 until work went on, and memory and disk per machine and day.
 
+## What it found
+
+The first rehearsal found wrong totals. The cause was
+[KAFKA-21349](https://issues.apache.org/jira/browse/KAFKA-21349), a mistake in
+Kafka 4.4 that shows when a broker is back within seconds of a crash. Brokers now
+stay away for 15 seconds here (`-back`). With `-back 0` the mistake can come back.
+
 ## Running it
 
 On one computer, with Docker, an hour of the plan squeezed into 45 seconds:

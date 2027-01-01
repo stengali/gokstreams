@@ -20,6 +20,7 @@ import (
 type keeper struct {
 	name string
 	cmd  func() *exec.Cmd // nil for none now
+	rest time.Duration    // between two processes, besides a moment
 	mu   sync.Mutex
 	p    *os.Process
 }
@@ -50,7 +51,7 @@ func (k *keeper) run(ctx context.Context) {
 			k.mu.Unlock()
 		}
 		f.Close()
-		pause(ctx, time.Duration(500+rand.IntN(1500))*time.Millisecond)
+		pause(ctx, k.rest+time.Duration(500+rand.IntN(1500))*time.Millisecond)
 	}
 }
 
@@ -137,7 +138,12 @@ func restartMachine(t *teller) {
 func hurtKafka(ctx context.Context) {
 	heal()
 	t := newTeller("kafka")
-	k := &keeper{name: "kafka", cmd: func() *exec.Cmd { return exec.Command("sh", "-c", "exec "+*kafka) }}
+	before := filepath.Join(*dir, "broker-was-here")
+	if _, err := os.Stat(before); err == nil {
+		pause(ctx, *back)
+	}
+	must(os.WriteFile(before, nil, 0o644))
+	k := &keeper{name: "kafka", rest: *back, cmd: func() *exec.Cmd { return exec.Command("sh", "-c", "exec "+*kafka) }}
 	go k.run(ctx)
 	go report(ctx, t, func() map[string]int64 { return map[string]int64{"memory": k.memory(), "disk": size(*data)} })
 	hourly(ctx, func(h int) {
