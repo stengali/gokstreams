@@ -1,7 +1,8 @@
 # gokstreams
 
 Stateful processing of Apache Kafka topics in pure Go: running totals that
-survive crashes, without a C library and without Java.
+survive crashes, without a C library and without Java. Everything builds and is
+tested with `CGO_ENABLED=0`. With cgo on, Pebble uses a little C of its own.
 
 **Status: early, unfinished work. Do not use it for anything that matters.**
 
@@ -14,6 +15,9 @@ state, and emit results. The library looks after the rest:
   "streams" group protocol, KIP-1071, so it needs Kafka 4.2 or newer).
 - Every state change is also written to a compacted Kafka topic. When a member
   dies, another one rebuilds the state from there.
+- State is kept on local disk (in [Pebble](https://github.com/cockroachdb/pebble)),
+  so it can be larger than memory, and a restarted worker reads back only what it
+  missed. The disk is just a copy: losing it costs time, not data.
 - Results, state changes and the input position are saved in one Kafka
   transaction, so either all of them count or none do.
 
@@ -27,7 +31,7 @@ same in both.
 ```mermaid
 flowchart LR
     In[(Input topic)] --> You[Your function]
-    You <--> State[State in memory]
+    You <--> State[State on local disk]
     subgraph T["One transaction: all or nothing"]
         Out[(Results)]
         Log[(Copy of the state)]
@@ -181,7 +185,8 @@ To see workers declared dead within seconds, set
   windows.
 - Windows close when newer records arrive. In a partition that goes quiet, the
   last windows stay open.
-- State lives in memory only, and a new owner reads all of it back.
+- A worker that takes over a partition it has no local copy of reads all of its
+  state back from Kafka first. There are no standby copies.
 - Not tested with large state, long runs, or brokers on separate machines.
 
 Apache Kafka is a trademark of the Apache Software Foundation. This project is
