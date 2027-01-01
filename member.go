@@ -16,6 +16,9 @@ type task struct {
 	partition int32
 	stores    map[string]map[string][]byte
 	next      map[string]int64 // next input offset to process, per topic
+
+	ready  bool // state is rebuilt, records may be processed
+	cancel context.CancelFunc
 }
 
 // member is one life of one worker. It is never reused after an error.
@@ -32,10 +35,11 @@ type member struct {
 	since    time.Time
 	dirty    map[string]map[int32]int64
 	prodErr  atomic.Pointer[error]
+	restored chan *task
 }
 
 func runMember(ctx context.Context, cfg *Config) error {
-	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}}
+	m := &member{cfg: cfg, tasks: map[int32]*task{}, txnID: cfg.App + "-" + uuid(), dirty: map[string]map[int32]int64{}, restored: make(chan *task)}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.MaxVersions(versions()),
@@ -59,7 +63,9 @@ func runMember(ctx context.Context, cfg *Config) error {
 	hbDone := make(chan struct{})
 	go func() { m.g.loop(hbCtx); close(hbDone) }()
 
-	err = m.loop(ctx)
+	taskCtx, stopTasks := context.WithCancel(ctx)
+	err = m.loop(ctx, taskCtx)
+	stopTasks()
 
 	// Whatever is unfinished is undone, then we say goodbye.
 	stopHB()
@@ -75,7 +81,7 @@ func runMember(ctx context.Context, cfg *Config) error {
 	return err
 }
 
-func (m *member) loop(ctx context.Context) error {
+func (m *member) loop(ctx, taskCtx context.Context) error {
 	for {
 		target, no, err := m.g.assignment()
 		if err != nil {
@@ -85,11 +91,10 @@ func (m *member) loop(ctx context.Context) error {
 			if err := m.commit(ctx); err != nil {
 				return err
 			}
-			if err := m.reassign(ctx, target); err != nil {
-				return err
-			}
+			m.reassign(taskCtx, target)
 			m.seen = no
 		}
+		m.activate()
 
 		pctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		fs := m.cl.PollRecords(pctx, 5000)
@@ -123,7 +128,7 @@ func (m *member) loop(ctx context.Context) error {
 
 func (m *member) process(r *kgo.Record) error {
 	t := m.tasks[r.Partition]
-	if t == nil || r.Offset < t.next[r.Topic] {
+	if t == nil || !t.ready || r.Offset < t.next[r.Topic] {
 		return nil // left over from a partition we gave away
 	}
 	if !m.inTxn {
@@ -190,44 +195,78 @@ func (m *member) commit(ctx context.Context) error {
 }
 
 // reassign runs between transactions, so dropping a task loses nothing.
-func (m *member) reassign(ctx context.Context, target []int32) error {
+func (m *member) reassign(ctx context.Context, target []int32) {
 	drop := map[string][]int32{}
-	for p := range m.tasks {
+	for p, t := range m.tasks {
 		if !slices.Contains(target, p) {
+			t.cancel()
 			delete(m.tasks, p)
-			for _, t := range m.cfg.Inputs {
-				drop[t] = append(drop[t], p)
+			for _, topic := range m.cfg.Inputs {
+				drop[topic] = append(drop[topic], p)
 			}
 		}
 	}
 	m.cl.RemoveConsumePartitions(drop)
-	var fresh []*task
 	for _, p := range target {
 		if m.tasks[p] == nil {
 			t := &task{partition: p}
+			var tctx context.Context
+			tctx, t.cancel = context.WithCancel(ctx)
 			m.tasks[p] = t
-			fresh = append(fresh, t)
+			go m.prepare(tctx, t)
 		}
 	}
 	m.g.holds(m.tasks)
-	for _, t := range fresh {
-		start := time.Now()
+}
+
+// prepare rebuilds a task's state in the background, so that a partition that
+// cannot be rebuilt yet never holds up the partitions that can.
+func (m *member) prepare(ctx context.Context, t *task) {
+	start := time.Now()
+	for {
 		n, err := m.restore(ctx, t)
-		if err != nil {
-			return fmt.Errorf("restore partition %d: %w", t.partition, err)
-		}
-		add := map[string]map[int32]kgo.Offset{}
-		for _, topic := range m.cfg.Inputs {
-			o := kgo.NewOffset().AtStart()
-			if t.next[topic] > 0 {
-				o = kgo.NewOffset().At(t.next[topic])
+		if err == nil {
+			m.cfg.Logf("partition %d: read back %d changes in %v, continuing at %v", t.partition, n, time.Since(start).Round(time.Millisecond), t.next)
+			select {
+			case m.restored <- t:
+			case <-ctx.Done():
 			}
-			add[topic] = map[int32]kgo.Offset{t.partition: o}
+			return
 		}
-		m.cl.AddConsumePartitions(add)
-		m.cfg.Logf("took partition %d: read back %d changes in %v, continuing at %v", t.partition, n, time.Since(start).Round(time.Millisecond), t.next)
+		if ctx.Err() != nil {
+			return
+		}
+		m.cfg.Logf("partition %d: cannot rebuild its state yet, trying again: %v", t.partition, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
-	return nil
+}
+
+// activate starts reading input for tasks whose state is complete.
+func (m *member) activate() {
+	for {
+		select {
+		case t := <-m.restored:
+			if m.tasks[t.partition] != t {
+				continue // given away in the meantime
+			}
+			add := map[string]map[int32]kgo.Offset{}
+			for _, topic := range m.cfg.Inputs {
+				o := kgo.NewOffset().AtStart()
+				if t.next[topic] > 0 {
+					o = kgo.NewOffset().At(t.next[topic])
+				}
+				add[topic] = map[int32]kgo.Offset{t.partition: o}
+			}
+			t.ready = true
+			m.cl.AddConsumePartitions(add)
+		default:
+			return
+		}
+	}
 }
 
 // restore rebuilds a task's state from its changelogs. The order matters:
@@ -242,7 +281,7 @@ func (m *member) reassign(ctx context.Context, target []int32) error {
 //  3. Read, committed records only, until that end. Reading cannot get past an
 //     undecided transaction, so this waits for it to be settled.
 func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.TxnTimeout+10*time.Second)
 	defer cancel()
 	next, err := m.g.committed(ctx, t.partition)
 	if err != nil {
@@ -278,16 +317,12 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 			return n, err
 		}
 		for at := int64(0); at < end.Offset; {
-			if _, _, err := m.g.assignment(); err != nil {
-				rc.Close()
-				return n, err
-			}
 			pctx, cancel := context.WithTimeout(ctx, time.Second)
 			fs := rc.PollFetches(pctx)
 			cancel()
 			if ctx.Err() != nil {
 				rc.Close()
-				return n, fmt.Errorf("changelog %s stuck at %d of %d: %w", topic, at, end.Offset, ctx.Err())
+				return n, fmt.Errorf("%s stops at %d of %d; %s", topic, at, end.Offset, m.whoBlocks(topic, t.partition))
 			}
 			for _, fe := range fs.Errors() {
 				if fe.Topic != "" {
@@ -311,4 +346,39 @@ func (m *member) restore(ctx context.Context, t *task) (n int, err error) {
 		rc.Close()
 	}
 	return n, nil
+}
+
+// whoBlocks explains which undecided transaction stops a partition from being
+// read. Kafka normally ends it once its timeout has passed. If it does not, the
+// transaction is "hanging" (KAFKA-20734 is one cause: a broker that forgets to
+// write the end marker while it restarts). Ending it needs cluster admin
+// rights and a decision, so the library names it and leaves it alone.
+func (m *member) whoBlocks(topic string, partition int32) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	adm := kadm.NewClient(m.cl)
+	set := kadm.TopicsSet{}
+	set.Add(topic, partition)
+	ps, err := adm.DescribeProducers(ctx, set)
+	if err != nil {
+		return fmt.Sprintf("could not ask Kafka why: %v", err)
+	}
+	for _, p := range ps.SortedProducers() {
+		if p.CurrentTxnStartOffset < 0 {
+			continue
+		}
+		state := "unknown"
+		if txns, err := adm.ListTransactions(ctx, []int64{p.ProducerID}, nil); err == nil {
+			for _, tx := range txns.Sorted() {
+				state = tx.State
+			}
+		}
+		msg := fmt.Sprintf("an undecided transaction of producer %d blocks it from offset %d (last write %s, coordinator says %s)",
+			p.ProducerID, p.CurrentTxnStartOffset, time.UnixMilli(p.LastTimestamp).UTC().Format(time.RFC3339), state)
+		if state == "CompleteAbort" {
+			msg += fmt.Sprintf(". Kafka aborted it but did not mark this partition. An administrator can: kafka-transactions.sh --bootstrap-server ... abort --topic %s --partition %d --start-offset %d", topic, partition, p.CurrentTxnStartOffset)
+		}
+		return msg
+	}
+	return "no undecided transaction found"
 }
