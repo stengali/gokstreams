@@ -6,6 +6,7 @@
 #   git clone -q https://github.com/stengali/gokstreams && gokstreams/cmd/soak/deploy/google.sh up
 #
 #   google.sh up        makes everything and starts; asks first
+#   google.sh again     starts over with the code as it is now; asks first
 #   google.sh report    shows the last report, at most five minutes old
 #   google.sh down      removes everything
 #
@@ -28,10 +29,13 @@ bucket=gs://soak-test-$project public=gs://soak-report-$project account=soak-tes
 machines=(soak-kafka1 soak-kafka2 soak-kafka3 soak-workers)
 existing() { gcloud compute instances list --filter 'name~^soak-' --format 'value(name,zone.basename())'; }
 
+# up makes everything; with "again" as its argument only the machines are new.
 up() {
+	local again=${1:-}
 	command -v go > /dev/null || { echo "this needs Go"; exit 1; }
 	gcloud services enable compute.googleapis.com storage.googleapis.com iam.googleapis.com
-	[ -z "$(existing)" ] || { echo "there is a test already; see: google.sh down"; exit 1; }
+	[ -n "$again" ] || [ -z "$(existing)" ] || { echo "there is a test already; see: google.sh again, google.sh down"; exit 1; }
+	[ -z "$again" ] || echo "This deletes the machines of the test that is there, with all they hold."
 	read -r -p "Start four $type machines in $region for $hours hours, in project $project? Type yes: " answer
 	[ "$answer" = yes ] || exit 1
 	trap 'echo "That failed halfway. Run: $0 down"' ERR
@@ -45,23 +49,15 @@ up() {
 		[ "$(sha512sum < "$build/kafka.tgz" | cut -d' ' -f1)" = "$want" ] || { echo "the Kafka download is damaged"; false; }
 	fi
 
-	gcloud storage buckets create "$bucket" --location "$region" --uniform-bucket-level-access --quiet
-	gcloud storage buckets create "$public" --location "$region" --uniform-bucket-level-access --quiet
-	gcloud storage buckets add-iam-policy-binding "$public" --member allUsers --role roles/storage.objectViewer > /dev/null
-	gcloud storage cp --quiet "$build"/* "$bucket/bin/"
-	# The machines may use these two buckets and nothing else.
-	gcloud iam service-accounts create soak-test --quiet
-	for b in "$bucket" "$public"; do
-		n=0 # a new account is not known everywhere at once
-		until gcloud storage buckets add-iam-policy-binding "$b" --member "serviceAccount:$account" --role roles/storage.objectAdmin > /dev/null; do
-			n=$((n + 1)); [ $n -lt 8 ] || { echo "could not let the machines use $b"; false; }
-			sleep "${SETTLE:-10}"
-		done
-	done
+	if [ -n "$again" ]; then
+		remove_machines
+		gcloud storage mv --quiet "$bucket/logs" "$bucket/logs-before-$(date +%s)" > /dev/null 2>&1 || true
+		gcloud storage mv --quiet "$public/report.txt" "$public/report-before-$(date +%s).txt" > /dev/null 2>&1 || true
+		gcloud storage cp --quiet "$build"/* "$bucket/bin/"
+	else
+		surroundings
+	fi
 
-	gcloud compute networks create soak --subnet-mode custom --quiet
-	gcloud compute networks subnets create soak --network soak --region "$region" --range 10.77.0.0/24 --quiet
-	gcloud compute firewall-rules create soak-inside --network soak --allow tcp,udp,icmp --source-ranges 10.77.0.0/24 --quiet
 	read -r -a zones <<< "$(gcloud compute zones list --filter "region:$region AND status=UP" --format 'value(name)' | head -3 | tr '\n' ' ')"
 	[ ${#zones[@]} = 3 ] || { echo "$region does not have three zones"; false; }
 
@@ -79,6 +75,31 @@ up() {
 	echo
 	echo "Started. The input begins at $(date -d "@$start"), and Google deletes the machines at $stop."
 	echo "The report, from about ten minutes after that on: https://storage.googleapis.com/${public#gs://}/report.txt"
+}
+
+# surroundings makes all but the machines.
+surroundings() {
+	gcloud storage buckets create "$bucket" --location "$region" --uniform-bucket-level-access --quiet
+	gcloud storage buckets create "$public" --location "$region" --uniform-bucket-level-access --quiet
+	gcloud storage buckets add-iam-policy-binding "$public" --member allUsers --role roles/storage.objectViewer > /dev/null
+	gcloud storage cp --quiet "$build"/* "$bucket/bin/"
+	# The machines may use these two buckets and nothing else.
+	gcloud iam service-accounts create soak-test --quiet
+	for b in "$bucket" "$public"; do
+		n=0 # a new account is not known everywhere at once
+		until gcloud storage buckets add-iam-policy-binding "$b" --member "serviceAccount:$account" --role roles/storage.objectAdmin > /dev/null; do
+			n=$((n + 1)); [ $n -lt 8 ] || { echo "could not let the machines use $b"; false; }
+			sleep "${SETTLE:-10}"
+		done
+	done
+
+	gcloud compute networks create soak --subnet-mode custom --quiet
+	gcloud compute networks subnets create soak --network soak --region "$region" --range 10.77.0.0/24 --quiet
+	gcloud compute firewall-rules create soak-inside --network soak --allow tcp,udp,icmp --source-ranges 10.77.0.0/24 --quiet
+}
+
+remove_machines() {
+	existing | while read -r name zone; do gcloud compute instances delete "$name" --zone "$zone" --quiet < /dev/null; done
 }
 
 # startup is what a machine does every time it starts.
@@ -132,7 +153,7 @@ U
 }
 
 down() {
-	existing | while read -r name zone; do gcloud compute instances delete "$name" --zone "$zone" --quiet; done
+	remove_machines
 	gcloud compute firewall-rules delete soak-inside --quiet 2> /dev/null || true
 	gcloud compute networks subnets delete soak --region "$region" --quiet 2> /dev/null || true
 	gcloud compute networks delete soak --quiet 2> /dev/null || true
@@ -144,6 +165,7 @@ down() {
 
 case ${1:-} in
 up) up ;;
+again) up again ;;
 report) gcloud storage cat "$public/report.txt" ;;
 down) down ;;
 *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 1 ;;

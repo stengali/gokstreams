@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -31,7 +32,7 @@ func checkRegroup(topic string) bool {
 // fillGlobal writes the table for the global job, with rows that are replaced,
 // deleted, and taken back.
 func fillGlobal() {
-	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-table-feeder"))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-table-feeder"), kgo.MetadataMinAge(100*time.Millisecond))
 	must(err)
 	defer cl.Close()
 	for _, commit := range []bool{true, true, false} {

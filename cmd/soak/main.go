@@ -107,7 +107,8 @@ func main() {
 }
 
 func seeds(opts ...kgo.Opt) []kgo.Opt {
-	return append([]kgo.Opt{kgo.SeedBrokers(strings.Split(*broker, ",")...)}, opts...)
+	// For the age, see Config.connect of the library.
+	return append([]kgo.Opt{kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.MetadataMinAge(100 * time.Millisecond)}, opts...)
 }
 
 // The plan. Hours count from the start of the test; a day has 24.

@@ -46,6 +46,15 @@ Two rehearsals then passed: 38 hours of 45 seconds on six containers, and 17 on
 four (`FOUR=1`). Work went on at most 23 seconds after a fault. About 9 of those
 are the time Kafka needs to notice that a broker is dead.
 
+The first hours on real machines began with a find too, though not a wrong
+result: after half an hour only a fortieth of the planned input came in. Kafka
+refuses the first records of a transaction while the one before is being wound
+up, and the client then waited up to 5 seconds before it tried again. A writer
+that was behind began each transaction right after the last, so it met this every
+time and stayed slow. The library had the same weakness, and both now wait a
+tenth of a second. With a Kafka set to refuse like that at once, a worker without
+the change finished nothing in 50 seconds, and with it kept up.
+
 ## Running it
 
 On one computer, with Docker, an hour of the plan squeezed into 45 seconds:
@@ -61,8 +70,8 @@ On rented machines, **which costs money** unless a free trial pays:
 - `deploy/aws.sh` uses six machines at Amazon.
 
 Each says at its top what it makes, and both make sure that the machines are
-deleted at the end even if nobody looks. Neither has been run for real yet, only
-against imitations.
+deleted at the end even if nobody looks. `aws.sh` has only been
+run against an imitation of Amazon.
 
 On other machines, give each a directory `/opt/soak` as described in
 `deploy/machine.sh` and run that.

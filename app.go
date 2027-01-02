@@ -358,9 +358,14 @@ func runWorker(ctx context.Context, cfg *Config) {
 	}
 }
 
-// connect has the options that all connections share.
+// connect has the options that all connections share. The client waits for news
+// of the cluster before it sends a refused record again, by default up to 5
+// seconds. Kafka refuses the first records of a transaction for as long as the
+// one before is being wound up, so a transaction right after another could take
+// those 5 seconds, every time.
 func (c *Config) connect() []kgo.Opt {
-	return append(slices.Clone(c.Client), kgo.SeedBrokers(c.Brokers...))
+	opts := append([]kgo.Opt{kgo.MetadataMinAge(100 * time.Millisecond)}, c.Client...)
+	return append(opts, kgo.SeedBrokers(c.Brokers...))
 }
 
 const byKey = int32(-1)

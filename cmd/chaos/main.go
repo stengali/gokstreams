@@ -285,7 +285,7 @@ func feedUntil(end time.Time, tick <-chan time.Time) error {
 	if *fnvKeys {
 		hasher = kgo.SaramaCompatHasher(func(b []byte) uint32 { h := fnv.New32a(); h.Write(b); return h.Sum32() })
 	}
-	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-feeder"),
+	cl, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*broker, ",")...), kgo.TransactionalID(*in+"-feeder"), kgo.MetadataMinAge(100*time.Millisecond),
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(hasher)))
 	must(err)
 	defer cl.Close()
