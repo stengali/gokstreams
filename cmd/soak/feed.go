@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -23,11 +25,15 @@ func feed(ctx context.Context) {
 		}
 	}
 	pause(ctx, time.Until(begin()))
+	pace := &pace{since: time.Now()}
 	for ctx.Err() == nil && time.Now().Before(end()) {
-		if err := write(ctx); err != nil {
+		if err := write(ctx, pace); err != nil {
 			log.Printf("the writer starts over: %v", err)
 			pause(ctx, time.Second)
 		}
+	}
+	if time.Now().Before(end()) { // stopped; machine.sh starts it again
+		log.Fatal("the writer was stopped before the end")
 	}
 	log.Print("all input written")
 }
@@ -70,14 +76,62 @@ func age() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-func write(ctx context.Context) error {
-	cl, err := kgo.NewClient(seeds(kgo.TransactionalID("soak-feeder"), kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))...)
+// pace is how the writer got on in the last minute. It goes into the report,
+// because a slow writer makes for an easy test.
+type pace struct {
+	since              time.Time
+	done, failed       int
+	wrote, ended       time.Duration // together
+	maxWrote, maxEnded time.Duration
+}
+
+func (p *pace) String() string {
+	n := time.Duration(max(1, p.done))
+	ms := func(d time.Duration) int64 { return d.Milliseconds() }
+	return fmt.Sprintf("minute to %s: %d transactions, %d failed; writing one took %d ms, at most %d; ending it %d ms, at most %d\n",
+		time.Now().UTC().Format(time.TimeOnly), p.done, p.failed, ms(p.wrote/n), ms(p.maxWrote), ms(p.ended/n), ms(p.maxEnded))
+}
+
+// add counts one transaction, and tells once a minute. Slow minutes go to the
+// log as well.
+func (p *pace) add(wrote, ended time.Duration, err error) {
+	if err != nil {
+		p.failed++
+	} else {
+		p.done++
+	}
+	p.wrote, p.ended = p.wrote+wrote, p.ended+ended
+	p.maxWrote, p.maxEnded = max(p.maxWrote, wrote), max(p.maxEnded, ended)
+	took := time.Since(p.since)
+	if took < time.Minute {
+		return
+	}
+	s := p.String()
+	if err := replace(filepath.Join(*dir, "feed.txt"), func(w io.Writer) error { _, err := io.WriteString(w, s); return err }); err != nil {
+		log.Print(err)
+	}
+	if float64(p.done*batch) < took.Seconds()*float64(*rate)/2 {
+		log.Printf("slow: %s", s)
+	}
+	*p = pace{since: time.Now()}
+}
+
+const batch = 200 // records in a transaction
+
+func write(ctx context.Context, pace *pace) error {
+	cl, err := kgo.NewClient(seeds(kgo.WithLogger(kgo.BasicLogger(log.Writer(), kgo.LogLevelWarn, nil)), kgo.TransactionalID("soak-feeder"), kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))...)
 	must(err)
 	defer cl.Close()
-	const batch = 200
 	tick := time.NewTicker(time.Second * batch / time.Duration(*rate))
 	defer tick.Stop()
-	once := func() error {
+	once := func() (err error) {
+		began, wrote := time.Now(), time.Duration(0)
+		defer func() {
+			if wrote == 0 {
+				wrote = time.Since(began)
+			}
+			pace.add(wrote, time.Since(began)-wrote, err)
+		}()
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		if err := cl.BeginTransaction(); err != nil {
@@ -101,6 +155,7 @@ func write(ctx context.Context) error {
 		if err := failed.Err(); err != nil {
 			return err
 		}
+		wrote = time.Since(began)
 		return cl.EndTransaction(ctx, kgo.TransactionEndTry(commit))
 	}
 	for ; time.Now().Before(end()); <-tick.C {

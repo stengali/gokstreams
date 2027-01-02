@@ -96,3 +96,50 @@ func TestPlan(t *testing.T) {
 		}
 	}
 }
+
+// A test that gets hardly any input must not look fine.
+func TestSlow(t *testing.T) {
+	*start = time.Now().Add(-5*time.Hour - 30*time.Minute).Unix()
+	defer func() { *start = 0 }()
+	perHour := planned(at(1))
+	for _, x := range []struct {
+		name     string
+		hours    []int64 // thousandths of the plan
+		problems int
+	}{
+		{"all there", []int64{1000, 950, 980, 1000, 990}, 0},
+		{"an hour with trouble, over now", []int64{1000, 300, 980, 1000, 990}, 0},
+		{"stopped", []int64{1000, 1000, 1000, 1000, 0}, 1},
+		{"slow for long", []int64{700, 30, 30, 30, 30}, 2},
+	} {
+		c := newChecker()
+		for h, n := range x.hours {
+			c.Hourly[h] = perHour * n / 1000
+			c.Records += c.Hourly[h]
+		}
+		if ps := c.problems(time.Now()); len(ps) != x.problems {
+			t.Errorf("%s: %q", x.name, ps)
+		}
+	}
+}
+
+// Work that stands still is a problem while it does, not only once it goes on.
+func TestStuck(t *testing.T) {
+	c, now := newChecker(), time.Now()
+	look := func(after time.Duration, done int64) {
+		c.stalls(&look{at: now.Add(after), done: map[string]map[string]map[int32]int64{"totals": {left: {0: done}}}, ends: map[string]map[int32]int64{left: {0: 100}}})
+	}
+	look(0, 10)
+	look(*recover_/2, 10)
+	if len(c.Stuck) != 0 {
+		t.Errorf("too early: %q", c.Stuck)
+	}
+	look(*recover_+time.Minute, 10)
+	if len(c.Stuck) != 1 || len(c.Stalls) != 0 {
+		t.Errorf("not noticed: %q, %q", c.Stuck, c.Stalls)
+	}
+	look(*recover_+2*time.Minute, 20)
+	if len(c.Stuck) != 0 || len(c.Stalls) != 1 {
+		t.Errorf("not over: %q, %q", c.Stuck, c.Stalls)
+	}
+}

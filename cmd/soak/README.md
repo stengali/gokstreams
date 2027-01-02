@@ -30,7 +30,10 @@ read all input there was when the result was seen, and nothing explains it.
 The checker saves itself, and goes on from there if it is stopped.
 
 `report.txt` has the verdict so far, what broke and how often, how long it took
-until work went on, and memory and disk per machine and day.
+until work went on, and memory and disk per machine and day. It also says how
+much of the planned input came in and how long the writer's transactions take.
+Less than half of the plan counts as a problem: with little to do, a right count
+proves little. So does work that stands still, already while it does.
 
 ## What it found
 

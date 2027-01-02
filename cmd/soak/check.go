@@ -29,6 +29,7 @@ type checker struct {
 	Next     map[string]map[int32]int64 // where to read on
 	Round    int64
 	Records  int64
+	Hourly   map[int]int64    // input records read, by hour of the plan
 	Read     map[string]int64 // results, by job
 	Missing  map[string]int64
 	Wrong    map[string]int64 // results that should not exist, or exist twice
@@ -42,6 +43,7 @@ type checker struct {
 	Ended   []time.Time // the last faults
 	Longest time.Duration
 	Stalls  []string // that took too long
+	Stuck   []string // what stands still now, for too long
 	Stalled map[string]map[int32]time.Time
 	Done    map[string]map[int32]int64
 	Levels  map[string]map[int]*level // by what and day
@@ -52,7 +54,7 @@ type checker struct {
 type level struct{ N, Sum, Max int64 }
 
 func newChecker() *checker {
-	return &checker{Models: newModels(), Next: map[string]map[int32]int64{}, Read: map[string]int64{}, Missing: map[string]int64{}, Wrong: map[string]int64{},
+	return &checker{Models: newModels(), Next: map[string]map[int32]int64{}, Hourly: map[int]int64{}, Read: map[string]int64{}, Missing: map[string]int64{}, Wrong: map[string]int64{},
 		Faults: map[string]int{}, Stalled: map[string]map[int32]time.Time{}, Done: map[string]map[int32]int64{}, Levels: map[string]map[int]*level{}}
 }
 
@@ -77,6 +79,7 @@ func (c *checker) take(r *kgo.Record) {
 	switch r.Topic {
 	case left, right:
 		c.Records++
+		c.Hourly[hourOf(time.Now())]++
 		if err := c.input(r); err != nil {
 			c.Lost = err.Error()
 		}
@@ -255,6 +258,7 @@ func (c *checker) wrong(l *look, job string) {
 // stalls notices partitions in which a job gets no further, and for how long
 // after the last fault.
 func (c *checker) stalls(l *look) {
+	c.Stuck = nil
 	for job, topics := range l.done {
 		if c.Stalled[job] == nil {
 			c.Stalled[job], c.Done[job] = map[int32]time.Time{}, map[int32]int64{}
@@ -263,26 +267,57 @@ func (c *checker) stalls(l *look) {
 			done, since := topics[left][p], c.Stalled[job][p]
 			if since.IsZero() || done > c.Done[job][p] || done >= end {
 				c.Done[job][p], c.Stalled[job][p] = max(done, c.Done[job][p]), l.at
-				if since.IsZero() {
-					continue
-				}
-				from := since
-				for _, e := range c.Ended {
-					if e.After(from) && e.Before(l.at) {
-						from = e
+				if took := c.stood(since, l.at); !since.IsZero() {
+					c.Longest = max(c.Longest, took)
+					if took > *recover_ && len(c.Stalls) < 50 {
+						c.Stalls = append(c.Stalls, fmt.Sprintf("%s: %s, partition %d, took %v to go on", l.at.UTC().Format(time.DateTime), job, p, took))
 					}
 				}
-				took := l.at.Sub(from).Round(time.Second)
-				c.Longest = max(c.Longest, took)
-				if took > *recover_ && len(c.Stalls) < 50 {
-					c.Stalls = append(c.Stalls, fmt.Sprintf("%s: %s, partition %d, took %v to go on", l.at.UTC().Format(time.DateTime), job, p, took))
-				}
+			} else if took := c.stood(since, l.at); took > *recover_ {
+				c.Stuck = append(c.Stuck, fmt.Sprintf("%s, partition %d, has stood still for %v", job, p, took))
 			}
 		}
 	}
 }
 
-func (c *checker) problems() (ps []string) {
+// stood is how long work has not gone on, not counting the time a fault lasted.
+func (c *checker) stood(since, now time.Time) time.Duration {
+	for _, e := range c.Ended {
+		if e.After(since) && e.Before(now) {
+			since = e
+		}
+	}
+	return now.Sub(since).Round(time.Second)
+}
+
+// planned is how many records the writer should have written by now. One in ten
+// transactions is taken back.
+func planned(now time.Time) int64 {
+	if now.After(end()) {
+		now = end()
+	}
+	return int64(max(0, now.Sub(begin()).Seconds()) * float64(*rate) * 0.9)
+}
+
+// slow says so if much less comes in than planned. Then everything can be right
+// and still prove little, and work that stands still altogether shows as this.
+// It looks at the last whole hour, and at the whole time once an hour is over.
+func (c *checker) slow(now time.Time) (ps []string) {
+	h := min(hourOf(now), *hours) - 1
+	if h < 0 {
+		return nil
+	}
+	// In a rehearsal the faults take most of some hours.
+	if n, want := c.Hourly[h], planned(at(1)); n < want/2 && *hour >= 10*time.Minute {
+		ps = append(ps, fmt.Sprintf("only %d%% of the planned input came in during hour %d", 100*n/want, h))
+	}
+	if want := planned(now); c.Records < want/2 {
+		ps = append(ps, fmt.Sprintf("only %d%% of the planned input has come in since the start", 100*c.Records/want))
+	}
+	return ps
+}
+
+func (c *checker) problems(now time.Time) (ps []string) {
 	if c.Lost != "" {
 		ps = append(ps, "the check itself failed: "+c.Lost)
 	}
@@ -297,12 +332,13 @@ func (c *checker) problems() (ps []string) {
 	if len(c.Stalls) > 0 {
 		ps = append(ps, fmt.Sprintf("%d times work took longer than %v to go on after a fault", len(c.Stalls), *recover_))
 	}
-	return ps
+	ps = append(ps, c.Stuck...)
+	return append(ps, c.slow(now)...)
 }
 
 func (c *checker) write(w io.Writer, finished bool) {
 	now := time.Now()
-	ps := c.problems()
+	ps := c.problems(now)
 	word := "RUNNING, all right so far"
 	switch {
 	case finished && len(ps) > 0:
@@ -318,7 +354,10 @@ func (c *checker) write(w io.Writer, finished bool) {
 	for _, p := range ps {
 		fmt.Fprintln(w, "PROBLEM:", p)
 	}
-	fmt.Fprintf(w, "\n%d input records, %d keys\n", c.Records, len(c.Totals))
+	fmt.Fprintf(w, "\n%d input records, %d%% of the plan, %d keys\n", c.Records, 100*c.Records/max(1, planned(now)), len(c.Totals))
+	if b, err := os.ReadFile(filepath.Join(*dir, "feed.txt")); err == nil {
+		fmt.Fprintf(w, "writer, %s", b)
+	}
 	for _, j := range jobs {
 		l := c.Ledgers[j]
 		fmt.Fprintf(w, "  %-9s %d results right, %d missing, %d wrong or repeated; on their way %d, still to explain %d\n", j, l.Agreed, c.Missing[j], c.Wrong[j], len(l.Due), len(l.Extra))
@@ -502,7 +541,7 @@ func runCheck(ctx context.Context) bool {
 			c.report(true)
 			must(c.save())
 			c.write(os.Stdout, true)
-			return len(c.problems()) == 0 && c.Broken > 0
+			return len(c.problems(time.Now())) == 0 && c.Broken > 0
 		}
 	}
 	c.report(false)
